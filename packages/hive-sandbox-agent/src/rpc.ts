@@ -1,0 +1,209 @@
+import type {
+    AgentErrorObject,
+    AgentNotificationMap,
+    AgentNotificationMethod,
+} from '@onlook/hive-sandbox-contract';
+import { AGENT_ERROR_CODE, JSONRPC_VERSION } from '@onlook/hive-sandbox-contract';
+
+import type { AgentConfig } from './config';
+import type { Workspace } from './paths';
+import type { WatchHub } from './watch';
+import { AgentError } from './errors';
+
+export interface MethodContext {
+    requestId: string;
+    workspace: Workspace;
+    watches: WatchHub;
+    socketId: string;
+    config: AgentConfig;
+    notify: <M extends AgentNotificationMethod>(
+        method: M,
+        params: AgentNotificationMap[M],
+    ) => Promise<void>;
+}
+
+export type MethodHandler = (params: unknown, ctx: MethodContext) => Promise<unknown>;
+
+export interface OutboundMessage {
+    jsonrpc: typeof JSONRPC_VERSION;
+    id?: string | null;
+    method?: string;
+    params?: unknown;
+    result?: unknown;
+    error?: AgentErrorObject;
+}
+
+/**
+ * Methods the file agent answers with `not_implemented`.
+ * T5 (commands, the dev task, the terminal) replaces these handlers.
+ */
+export const LATER_METHODS = [
+    'exec.run',
+    'exec.spawn',
+    'exec.open',
+    'exec.restart',
+    'exec.kill',
+    'task.get',
+    'task.open',
+    'task.run',
+    'task.restart',
+    'task.stop',
+    'task.setup',
+    'pty.create',
+    'pty.open',
+    'pty.write',
+    'pty.resize',
+    'pty.run',
+    'pty.kill',
+    'git.status',
+] as const;
+
+export type LaterMethod = (typeof LATER_METHODS)[number];
+
+type ParsedFrame =
+    | { ok: true; id: string; method: string; params: unknown }
+    | { ok: false; id: string | null; error: AgentErrorObject };
+
+export class RpcRouter {
+    private readonly handlers = new Map<string, MethodHandler>();
+
+    register(method: string, handler: MethodHandler): void {
+        this.handlers.set(method, handler);
+    }
+
+    async handle(raw: string, ctx: Omit<MethodContext, 'requestId'>): Promise<OutboundMessage> {
+        const parsed = parseRequestFrame(raw);
+        if (!parsed.ok) {
+            return { jsonrpc: JSONRPC_VERSION, id: parsed.id, error: parsed.error };
+        }
+        const handler = this.handlers.get(parsed.method);
+        if (handler === undefined) {
+            return {
+                jsonrpc: JSONRPC_VERSION,
+                id: parsed.id,
+                error: { code: AGENT_ERROR_CODE.methodNotFound, message: 'Method not found' },
+            };
+        }
+        try {
+            const result = await handler(parsed.params, { ...ctx, requestId: parsed.id });
+            return { jsonrpc: JSONRPC_VERSION, id: parsed.id, result };
+        } catch (error) {
+            return { jsonrpc: JSONRPC_VERSION, id: parsed.id, error: errorObject(error) };
+        }
+    }
+}
+
+export function createRouter(registerFiles: (router: RpcRouter) => void): RpcRouter {
+    const router = new RpcRouter();
+    registerFiles(router);
+    router.register('ping', (params) => {
+        requireObject(params);
+        return Promise.resolve({ pong: true as const });
+    });
+    for (const method of LATER_METHODS) {
+        router.register(method, () => {
+            throw new AgentError('not_implemented', 'Not implemented');
+        });
+    }
+    return router;
+}
+
+function parseRequestFrame(raw: string): ParsedFrame {
+    let value: unknown;
+    try {
+        value = parseJson(raw);
+    } catch {
+        return {
+            ok: false,
+            id: null,
+            error: { code: AGENT_ERROR_CODE.parseError, message: 'Parse error' },
+        };
+    }
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        return invalid(null);
+    }
+    const record = value as Record<string, unknown>;
+    const id = typeof record.id === 'string' ? record.id : null;
+    if (record.jsonrpc !== JSONRPC_VERSION || typeof record.method !== 'string' || id === null) {
+        return invalid(id);
+    }
+    if (!Object.prototype.hasOwnProperty.call(record, 'params')) {
+        return {
+            ok: false,
+            id,
+            error: {
+                code: AGENT_ERROR_CODE.invalidParams,
+                message: 'Invalid params',
+                data: { reason: 'invalid_params' },
+            },
+        };
+    }
+    return { ok: true, id, method: record.method, params: record.params };
+}
+
+function invalid(id: string | null): ParsedFrame {
+    return {
+        ok: false,
+        id,
+        error: { code: AGENT_ERROR_CODE.invalidRequest, message: 'Invalid Request' },
+    };
+}
+
+function errorObject(error: unknown): AgentErrorObject {
+    if (error instanceof AgentError) return error.toErrorObject();
+    console.error('hive-sandbox-agent: request failed', error);
+    return {
+        code: AGENT_ERROR_CODE.internal,
+        message: 'Internal error',
+        data: { reason: 'internal' },
+    };
+}
+
+export function parseJson(raw: string): unknown {
+    return JSON.parse(raw) as unknown;
+}
+
+export function requireObject(params: unknown): Record<string, unknown> {
+    if (typeof params !== 'object' || params === null || Array.isArray(params)) {
+        throw new AgentError('invalid_params', 'Invalid params');
+    }
+    return params as Record<string, unknown>;
+}
+
+export function requiredString(record: Record<string, unknown>, key: string): string {
+    const value = record[key];
+    if (typeof value !== 'string') {
+        throw new AgentError('invalid_params', `Expected string ${key}`);
+    }
+    return value;
+}
+
+export function optionalBoolean(record: Record<string, unknown>, key: string): boolean | undefined {
+    if (!Object.prototype.hasOwnProperty.call(record, key) || record[key] === undefined) {
+        return undefined;
+    }
+    const value = record[key];
+    if (typeof value !== 'boolean') {
+        throw new AgentError('invalid_params', `Expected boolean ${key}`);
+    }
+    return value;
+}
+
+export function optionalStringList(
+    record: Record<string, unknown>,
+    key: string,
+): string[] | undefined {
+    if (!Object.prototype.hasOwnProperty.call(record, key) || record[key] === undefined) {
+        return undefined;
+    }
+    const value = record[key];
+    if (!isStringArray(value)) {
+        throw new AgentError('invalid_params', `Expected string array ${key}`);
+    }
+    return value;
+}
+
+function isStringArray(value: unknown): value is string[] {
+    if (!Array.isArray(value)) return false;
+    return value.every((item: unknown) => typeof item === 'string');
+}

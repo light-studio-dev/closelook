@@ -62,6 +62,19 @@ if docker container inspect "$NAME" >/dev/null 2>&1; then
   exit 1
 fi
 
+bundle_agent() {
+  # The script already cd'd into docker/hive-sandbox.
+  root=$(CDPATH= cd -- "$(pwd)/../.." && pwd)
+  if ! command -v bun >/dev/null 2>&1; then
+    echo "bun is required to bundle the hive-sandbox agent before the image build." >&2
+    exit 1
+  fi
+  echo "Bundling hive-sandbox agent"
+  (cd "$root/packages/hive-sandbox-agent" && bun run bundle)
+}
+
+bundle_agent
+
 echo "Building $IMAGE"
 docker build -t "$IMAGE" .
 
