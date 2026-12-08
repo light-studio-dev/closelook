@@ -1,0 +1,123 @@
+#!/bin/sh
+# Start the demo container from the hive-sandbox base image.
+# 1 CPU, 2 GB RAM, memory+swap equal to RAM, no extra privileges, no docker.sock.
+# Requests --storage-opt size=3G. If the daemon rejects it, or accepts it without
+# capping the filesystem, the script says so and still starts. A real cap does
+# not cover the bind-mounted project directory.
+set -eu
+
+cd "$(dirname "$0")"
+
+IMAGE="${HIVE_SANDBOX_IMAGE:-hive-sandbox-base}"
+NAME="${HIVE_SANDBOX_CONTAINER:-hive-sandbox-demo}"
+PROJECT_DIR="${SANDBOX_PROJECT_DIR:-}"
+
+case "$IMAGE" in
+  hive-sandbox-*) ;;
+  *)
+    echo "image name must start with hive-sandbox-: $IMAGE" >&2
+    exit 1
+    ;;
+esac
+
+case "$NAME" in
+  hive-sandbox-*) ;;
+  *)
+    echo "container name must start with hive-sandbox-: $NAME" >&2
+    exit 1
+    ;;
+esac
+
+if [ -z "$PROJECT_DIR" ]; then
+  echo "Set SANDBOX_PROJECT_DIR to the project directory to mount at /workspace." >&2
+  exit 1
+fi
+
+if [ ! -d "$PROJECT_DIR" ]; then
+  echo "SANDBOX_PROJECT_DIR is not a directory: $PROJECT_DIR" >&2
+  exit 1
+fi
+
+PROJECT_DIR=$(CDPATH= cd -- "$PROJECT_DIR" && pwd)
+
+if docker container inspect "$NAME" >/dev/null 2>&1; then
+  echo "Container $NAME already exists. Remove only that container: docker rm -f $NAME" >&2
+  exit 1
+fi
+
+echo "Building $IMAGE"
+docker build -t "$IMAGE" .
+
+# $1 = disk requests --storage-opt size=3G. Anything else starts without it.
+run_container() {
+  if [ "${1:-}" = "disk" ]; then
+    docker run -d \
+      --name "$NAME" \
+      --cpus=1 \
+      --memory=2g \
+      --memory-swap=2g \
+      --security-opt no-new-privileges:true \
+      --init \
+      --mount "type=bind,src=${PROJECT_DIR},dst=/workspace" \
+      -w /workspace \
+      --storage-opt size=3G \
+      "$IMAGE"
+  else
+    docker run -d \
+      --name "$NAME" \
+      --cpus=1 \
+      --memory=2g \
+      --memory-swap=2g \
+      --security-opt no-new-privileges:true \
+      --init \
+      --mount "type=bind,src=${PROJECT_DIR},dst=/workspace" \
+      -w /workspace \
+      "$IMAGE"
+  fi
+}
+
+# Some daemons store size=3G and do not apply a quota. df is the check.
+report_disk() {
+  if [ "${1:-}" != "requested" ]; then
+    echo "Disk limit: not applied. The container is running without --storage-opt size=3G."
+    return
+  fi
+  kb=$(docker exec "$NAME" df -P / | awk 'NR==2 { print $2 }' || true)
+  case "${kb:-}" in
+    ''|*[!0-9]*)
+      echo "Disk limit: docker accepted --storage-opt size=3G. Could not read the root filesystem size."
+      ;;
+    *)
+      # 4 GiB in 1 KiB blocks. A real 3 GiB cap cannot report a larger device.
+      if [ "$kb" -gt 4194304 ]; then
+        echo "Disk limit: docker accepted --storage-opt size=3G, but the root filesystem is ${kb}K, so this daemon did not enforce it."
+      else
+        echo "Disk limit: root filesystem is ${kb}K, within the 3 GiB cap."
+      fi
+      ;;
+  esac
+  echo "The cap, when it exists, does not cover the bind-mounted /workspace."
+}
+
+log=$(mktemp)
+disk_state=rejected
+if run_container disk >"$log" 2>&1; then
+  cat "$log"
+  disk_state=requested
+else
+  cat "$log" >&2
+  if grep -Eqi 'storage-opt|storage opt|pquota|xfs quota|quota' "$log"; then
+    echo "Disk limit: the daemon rejected --storage-opt size=3G. Starting without it." >&2
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    run_container
+    disk_state=rejected
+  else
+    rm -f "$log"
+    exit 1
+  fi
+fi
+rm -f "$log"
+report_disk "$disk_state"
+
+echo "Started $NAME from $IMAGE. $PROJECT_DIR -> /workspace"
+echo "No host ports are published. next dev stays on 127.0.0.1:3000 inside the container."
