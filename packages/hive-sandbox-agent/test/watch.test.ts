@@ -28,6 +28,29 @@ describe('diffSnapshots', () => {
         expect(diffSnapshots(prev, next)).toEqual([{ type: 'rename', paths: ['sub', 'sub2'] }]);
     });
 
+    test('does not call a reused inode a rename unless size and mtime match', () => {
+        const reused = diffSnapshots(
+            new Map<string, Snap>([['a.txt', file(7, 10)]]),
+            new Map<string, Snap>([['b.txt', file(7, 50)]]),
+        );
+        expect(reused.some((event) => event.type === 'rename')).toBe(false);
+        expect(reused).toContainEqual({ type: 'remove', paths: ['a.txt'] });
+        expect(reused).toContainEqual({ type: 'add', paths: ['b.txt'] });
+
+        const zero = diffSnapshots(
+            new Map<string, Snap>([['a.txt', file(0, 10)]]),
+            new Map<string, Snap>([['b.txt', file(0, 10)]]),
+        );
+        expect(zero.some((event) => event.type === 'rename')).toBe(false);
+
+        expect(
+            diffSnapshots(
+                new Map<string, Snap>([['a.txt', file(7, 10)]]),
+                new Map<string, Snap>([['b.txt', file(7, 10)]]),
+            ),
+        ).toEqual([{ type: 'rename', paths: ['a.txt', 'b.txt'] }]);
+    });
+
     test('emits a separate change event per edited file', () => {
         const prev = new Map<string, Snap>([
             ['a.txt', file(1, 10)],
@@ -74,6 +97,40 @@ describe('polling watch', () => {
 
                 await unlink(path.join(dir, 'b.txt'));
                 await waitFor(events, 'remove', 'b.txt', pollMs * 2 + 500);
+            } finally {
+                hub.closeAll();
+            }
+        });
+    });
+
+    test('skips node_modules and .next without being asked', async () => {
+        await withWorkspace(async (dir) => {
+            await mkdir(path.join(dir, 'node_modules'), { recursive: true });
+            await mkdir(path.join(dir, '.next'), { recursive: true });
+            const workspace = await Workspace.open(dir);
+            const hub = new WatchHub({
+                workspace,
+                polling: true,
+                pollMs: 30,
+                native: false,
+            });
+            const events: { type: string; paths: string[] }[] = [];
+            try {
+                await hub.add('s1', '.', true, [], (event) => {
+                    events.push({ type: event.type, paths: [...event.paths] });
+                });
+                await writeFile(path.join(dir, 'node_modules', 'x.js'), 'skip');
+                await writeFile(path.join(dir, '.next', 'cache'), 'skip');
+                await writeFile(path.join(dir, 'keep.txt'), 'yes');
+                await waitFor(events, 'add', 'keep.txt', 400);
+                expect(
+                    events.some((event) =>
+                        event.paths.some(
+                            (filePath) =>
+                                filePath.includes('node_modules') || filePath.includes('.next'),
+                        ),
+                    ),
+                ).toBe(false);
             } finally {
                 hub.closeAll();
             }

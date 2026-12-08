@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
     copyFile,
     lstat,
@@ -83,7 +84,21 @@ export async function writeWorkspaceFile(
         if (fsErrorCode(error) !== 'ENOENT') throw mapFsError(error, input);
     }
     try {
-        await writeFile(located.absolute, bytes);
+        if (!overwrite) {
+            await writeFile(located.absolute, bytes, { flag: 'wx' });
+            return { ok: true };
+        }
+        const temporary = path.join(
+            parent,
+            `.${path.basename(located.absolute)}.${randomBytes(6).toString('hex')}.hive-tmp`,
+        );
+        try {
+            await writeFile(temporary, bytes, { flag: 'wx' });
+            await rename(temporary, located.absolute);
+        } catch (error) {
+            await unlink(temporary).catch(() => undefined);
+            throw error;
+        }
     } catch (error) {
         throw mapFsError(error, input);
     }
@@ -152,8 +167,10 @@ export async function renameWorkspacePath(
 ): Promise<FsOkResult> {
     const from = await workspace.resolve(oldInput);
     const to = await workspace.resolve(newInput);
+    if (pathsOverlap(from.relative, to.relative)) {
+        throw new AgentError('conflict', 'Source and target overlap', { path: newInput });
+    }
     await lstatOrThrow(from.absolute, oldInput);
-    if (from.relative === to.relative) return { ok: true };
     try {
         await lstat(to.absolute);
         throw new AgentError('already_exists', 'Already exists', { path: newInput });
@@ -180,15 +197,8 @@ export async function copyWorkspacePath(
     const source = await workspace.resolve(sourceInput);
     const target = await workspace.resolve(targetInput);
     const sourceInfo = await lstatOrThrow(source.absolute, sourceInput);
-    if (source.relative === target.relative) return { ok: true };
-    if (
-        sourceInfo.isDirectory() &&
-        !sourceInfo.isSymbolicLink() &&
-        (target.relative === source.relative || target.relative.startsWith(`${source.relative}/`))
-    ) {
-        throw new AgentError('conflict', 'Cannot copy a directory into itself', {
-            path: targetInput,
-        });
+    if (pathsOverlap(source.relative, target.relative)) {
+        throw new AgentError('conflict', 'Source and target overlap', { path: targetInput });
     }
     if (sourceInfo.isDirectory() && !sourceInfo.isSymbolicLink() && !recursive) {
         throw new AgentError('conflict', 'Directory copy requires recursive', {
@@ -212,7 +222,7 @@ export async function removeWorkspacePath(
     input: string,
     recursive: boolean,
 ): Promise<FsOkResult> {
-    const located = await workspace.resolve(input);
+    const located = await workspace.resolve(input, { followFinal: false });
     if (located.relative === '') {
         throw new AgentError('conflict', 'Cannot remove workspace root', { path: input });
     }
@@ -223,7 +233,16 @@ export async function removeWorkspacePath(
         if (fsErrorCode(error) === 'ENOENT') return { ok: true };
         throw mapFsError(error, input);
     }
-    if (info.isDirectory() && !info.isSymbolicLink()) {
+    if (info.isSymbolicLink()) {
+        try {
+            await unlink(located.absolute);
+        } catch (error) {
+            if (fsErrorCode(error) === 'ENOENT') return { ok: true };
+            throw mapFsError(error, input);
+        }
+        return { ok: true };
+    }
+    if (info.isDirectory()) {
         const names = await readdir(located.absolute);
         if (names.length > 0 && !recursive) {
             throw new AgentError('conflict', 'Directory is not empty', { path: input });
@@ -406,6 +425,13 @@ async function exists(absolute: string): Promise<boolean> {
         if (fsErrorCode(error) === 'ENOENT') return false;
         throw error;
     }
+}
+
+/** True when the paths are the same or one contains the other. */
+function pathsOverlap(source: string, target: string): boolean {
+    if (source === target) return true;
+    if (source === '' || target === '') return true;
+    return target.startsWith(`${source}/`) || source.startsWith(`${target}/`);
 }
 
 function toStat(info: Stats, isSymlink: boolean): FsStatResult {

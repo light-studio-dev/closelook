@@ -5,6 +5,7 @@ import type { AgentConfig, AgentConfigInput } from './config';
 import type { OutboundMessage, RpcRouter } from './rpc';
 import { ActivityReporter, disabledActivity } from './activity';
 import { FORBIDDEN_LISTEN_PORTS, resolveConfig } from './config';
+import { AgentError } from './errors';
 import { registerFileMethods } from './methods';
 import { Workspace } from './paths';
 import { createRouter } from './rpc';
@@ -38,8 +39,16 @@ interface AcceptedSocket {
     ok: true;
     id: string;
     queue: Promise<void>;
+    sendQueue: Promise<void>;
+    queueDepth: number;
     counted: boolean;
+    closed: boolean;
+    drain: (() => void) | null;
 }
+
+/** Bun drops websocket frames once about 16 MB is buffered. Stay far below that. */
+const SEND_HIGH_WATER = 1024 * 1024;
+const MAX_QUEUED_REQUESTS = 16;
 
 type SocketData = RejectedSocket | AcceptedSocket;
 
@@ -75,6 +84,10 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
         activity.note(sockets);
     };
 
+    if (config.port !== 0 && FORBIDDEN_LISTEN_PORTS.has(config.port)) {
+        throw new Error(`Refusing to listen on port ${String(config.port)}`);
+    }
+
     const server = Bun.serve<SocketData>({
         port: config.port,
         hostname: config.listenHost,
@@ -108,18 +121,14 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                 ws.data.counted = true;
                 bump(1);
             },
-            message(ws, message) {
+            async message(ws, message) {
                 if (!ws.data.ok) return;
+                const state = ws.data;
                 if (typeof message !== 'string') {
-                    ws.data.queue = ws.data.queue.then(() => {
-                        send(ws, {
-                            jsonrpc: JSONRPC_VERSION,
-                            id: null,
-                            error: {
-                                code: -32600,
-                                message: 'Invalid Request',
-                            },
-                        });
+                    await sendFrame(ws, state, {
+                        jsonrpc: JSONRPC_VERSION,
+                        id: null,
+                        error: { code: -32600, message: 'Invalid Request' },
                     });
                     return;
                 }
@@ -127,22 +136,67 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                     ws.close(1009, 'Message too big');
                     return;
                 }
-                const state = ws.data;
-                state.queue = state.queue.then(async () => {
-                    const response = await router.handle(message, {
-                        workspace,
-                        watches,
-                        socketId: state.id,
-                        config,
-                        notify: (method, params) => {
-                            send(ws, { jsonrpc: JSONRPC_VERSION, method, params });
+                if (state.queueDepth >= MAX_QUEUED_REQUESTS) {
+                    await sendFrame(ws, state, {
+                        jsonrpc: JSONRPC_VERSION,
+                        id: requestId(message),
+                        error: {
+                            code: -32603,
+                            message: 'Too many queued requests',
+                            data: { reason: 'internal' },
                         },
                     });
-                    send(ws, response);
+                    return;
+                }
+                state.queueDepth += 1;
+                const done = state.queue.then(async () => {
+                    try {
+                        const response = await router.handle(message, {
+                            workspace,
+                            watches,
+                            socketId: state.id,
+                            config,
+                            notify: async (method, params) => {
+                                await sendFrame(ws, state, {
+                                    jsonrpc: JSONRPC_VERSION,
+                                    method,
+                                    params,
+                                });
+                            },
+                        });
+                        await sendFrame(ws, state, response);
+                    } finally {
+                        state.queueDepth -= 1;
+                    }
                 });
+                state.queue = done.then(
+                    () => undefined,
+                    () => undefined,
+                );
+                try {
+                    await done;
+                } catch (error) {
+                    console.error('hive-sandbox-agent: request failed', error);
+                    try {
+                        ws.close(1011, 'Send failed');
+                    } catch {
+                        /* already closed */
+                    }
+                }
+            },
+            drain(ws) {
+                if (!ws.data.ok) return;
+                const resume = ws.data.drain;
+                ws.data.drain = null;
+                resume?.();
             },
             close(ws) {
-                if (!ws.data.ok || !ws.data.counted) return;
+                if (!ws.data.ok) return;
+                ws.data.closed = true;
+                const resume = ws.data.drain;
+                ws.data.drain = null;
+                resume?.();
+                if (!ws.data.counted) return;
                 watches.closeSocket(ws.data.id);
                 bump(-1);
             },
@@ -185,7 +239,16 @@ function authenticate(
         skewSeconds: current.sessionClockSkewSeconds,
     });
     if (!checked.ok) return checked;
-    return { ok: true, id: nextSocketId(), queue: Promise.resolve(), counted: false };
+    return {
+        ok: true,
+        id: nextSocketId(),
+        queue: Promise.resolve(),
+        sendQueue: Promise.resolve(),
+        queueDepth: 0,
+        counted: false,
+        closed: false,
+        drain: null,
+    };
 }
 
 function releaseServer(server: {
@@ -200,11 +263,76 @@ function releaseServer(server: {
     });
 }
 
-function send(ws: { send: (data: string) => void }, message: OutboundMessage): void {
+interface SocketSink {
+    send(data: string): number;
+    getBufferedAmount(): number;
+}
+
+/**
+ * Bun's send() returns 0 when the frame is dropped, a negative value when it
+ * was queued under backpressure, and a positive value when it was written.
+ * Wait until the buffer is back under the high-water mark before continuing.
+ */
+function sendFrame(ws: SocketSink, state: AcceptedSocket, message: OutboundMessage): Promise<void> {
+    const run = state.sendQueue.then(() => writeFrame(ws, state, message));
+    state.sendQueue = run.then(
+        () => undefined,
+        () => undefined,
+    );
+    return run;
+}
+
+async function writeFrame(
+    ws: SocketSink,
+    state: AcceptedSocket,
+    message: OutboundMessage,
+): Promise<void> {
+    if (state.closed) throw new AgentError('internal', 'WebSocket closed');
+    await waitForBuffer(ws, state, SEND_HIGH_WATER);
+    const status = ws.send(JSON.stringify(message));
+    if (status === 0) throw new AgentError('internal', 'WebSocket dropped a message');
+    if (status < 0 || ws.getBufferedAmount() > SEND_HIGH_WATER) {
+        await waitForBuffer(ws, state, SEND_HIGH_WATER);
+    }
+}
+
+function waitForBuffer(ws: SocketSink, state: AcceptedSocket, limit: number): Promise<void> {
+    if (state.closed) return Promise.reject(new AgentError('internal', 'WebSocket closed'));
+    if (ws.getBufferedAmount() <= limit) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+        const handles: {
+            timer?: ReturnType<typeof setInterval>;
+            timeout?: ReturnType<typeof setTimeout>;
+        } = {};
+        const finish = (error?: AgentError) => {
+            if (handles.timer !== undefined) clearInterval(handles.timer);
+            if (handles.timeout !== undefined) clearTimeout(handles.timeout);
+            if (state.drain === onDrain) state.drain = null;
+            if (error === undefined) resolve();
+            else reject(error);
+        };
+        const onDrain = () => {
+            if (state.closed) finish(new AgentError('internal', 'WebSocket closed'));
+            else if (ws.getBufferedAmount() <= limit) finish();
+        };
+        handles.timer = setInterval(() => {
+            if (state.closed) finish(new AgentError('internal', 'WebSocket closed'));
+            else if (ws.getBufferedAmount() <= limit) finish();
+        }, 10);
+        handles.timeout = setTimeout(() => {
+            finish(new AgentError('internal', 'WebSocket send timed out'));
+        }, 30_000);
+        state.drain = onDrain;
+    });
+}
+
+function requestId(raw: string): string | null {
     try {
-        ws.send(JSON.stringify(message));
-    } catch (error) {
-        console.error('hive-sandbox-agent: failed to send', error);
+        const value: unknown = JSON.parse(raw) as unknown;
+        if (typeof value !== 'object' || value === null || !('id' in value)) return null;
+        return typeof value.id === 'string' ? value.id : null;
+    } catch {
+        return null;
     }
 }
 

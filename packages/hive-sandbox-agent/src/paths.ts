@@ -123,12 +123,27 @@ export class Workspace {
     /**
      * Lexical confinement, then the nearest existing ancestor's real path.
      * A symlink under the workspace that points outside fails here.
+     * `followFinal: false` checks only the parent, so a symlink can be unlinked
+     * without following it out of the workspace.
      */
-    async resolve(input: string): Promise<{ relative: string; absolute: string }> {
+    async resolve(
+        input: string,
+        options?: { followFinal?: boolean },
+    ): Promise<{ relative: string; absolute: string }> {
         const relative = this.relative(input);
-        const absolute = this.abs(relative);
-        await this.assertContained(absolute, input);
-        return { relative, absolute };
+        const lexical = this.abs(relative);
+        const followFinal = options?.followFinal !== false;
+        if (!followFinal && relative !== '') {
+            const parent = path.dirname(lexical);
+            await this.assertContained(parent, input);
+            const realParent = await realpath(parent);
+            if (!this.contains(realParent)) {
+                throw new AgentError('forbidden_path', 'Path escapes workspace', { path: input });
+            }
+            return { relative, absolute: path.join(realParent, path.basename(lexical)) };
+        }
+        await this.assertContained(lexical, input);
+        return { relative, absolute: lexical };
     }
 
     private async assertContained(absolute: string, input: string): Promise<void> {

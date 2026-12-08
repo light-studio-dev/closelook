@@ -51,14 +51,14 @@ export class AgentClient {
         return client;
     }
 
-    call(method: string, params: unknown): Promise<RpcReply> {
+    call(method: string, params: unknown, timeoutMs = 5000): Promise<RpcReply> {
         this.nextId += 1;
         const id = String(this.nextId);
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.pending.delete(id);
                 reject(new Error(`timed out waiting for ${method}`));
-            }, 5000);
+            }, timeoutMs);
             this.pending.set(id, {
                 notes: [],
                 resolve: (reply) => {

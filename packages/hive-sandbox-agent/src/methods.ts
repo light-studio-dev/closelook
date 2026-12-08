@@ -1,7 +1,7 @@
 import type { FsWriteParams } from '@onlook/hive-sandbox-contract';
 
 import type { RpcRouter } from './rpc';
-import { buildArchive } from './archive';
+import { writeArchive } from './archive';
 import { AgentError } from './errors';
 import {
     copyWorkspacePath,
@@ -78,29 +78,31 @@ export function registerFileMethods(router: RpcRouter): void {
         const record = requireObject(params);
         const path = requiredString(record, 'path');
         const located = await ctx.workspace.resolve(path);
-        const built = await buildArchive(
+        transferSeq += 1;
+        const transferId = `t${String(transferSeq)}`;
+        let index = 0;
+        const summary = await writeArchive(
             ctx.workspace,
             located.relative,
             optionalStringList(record, 'excludes'),
             ctx.config.archiveChunkBytes,
+            async (chunk) => {
+                await ctx.notify('fs.archive.chunk', {
+                    id: ctx.requestId,
+                    transferId,
+                    index,
+                    data: chunk.toString('base64'),
+                });
+                index += 1;
+            },
         );
-        transferSeq += 1;
-        const transferId = `t${String(transferSeq)}`;
-        built.chunks.forEach((chunk, index) => {
-            ctx.notify('fs.archive.chunk', {
-                id: ctx.requestId,
-                transferId,
-                index,
-                data: chunk.toString('base64'),
-            });
-        });
         return {
             transferId,
             format: 'tar' as const,
             encoding: 'gzip' as const,
-            byteLength: built.gzip.length,
-            sha256: built.sha256,
-            chunkCount: built.chunks.length,
+            byteLength: summary.byteLength,
+            sha256: summary.sha256,
+            chunkCount: summary.chunkCount,
         };
     });
 
@@ -111,9 +113,7 @@ export function registerFileMethods(router: RpcRouter): void {
             requiredString(record, 'path'),
             optionalBoolean(record, 'recursive') ?? false,
             optionalStringList(record, 'excludes') ?? [],
-            (event) => {
-                ctx.notify('fs.watch.event', event);
-            },
+            (event) => ctx.notify('fs.watch.event', event),
         );
         return { watchId };
     });

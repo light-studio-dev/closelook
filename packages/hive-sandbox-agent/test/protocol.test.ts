@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { connect as connectTcp } from 'node:net';
 import path from 'node:path';
@@ -336,6 +337,34 @@ describe('agent protocol', () => {
             });
         });
     });
+
+    test('delivers an archive larger than 20 MB', async () => {
+        await withWorkspace(async (dir) => {
+            await writeFile(path.join(dir, 'big.bin'), randomBytes(20 * 1024 * 1024));
+            await withAgent(dir, async (agent, token) => {
+                const client = await AgentClient.connect(agentUrl(agent.port, token));
+                const reply = await client.call('fs.archive', { path: 'big.bin' }, 20_000);
+                const result = asRecord(reply.result);
+                if (
+                    typeof result.byteLength !== 'number' ||
+                    typeof result.chunkCount !== 'number' ||
+                    typeof result.sha256 !== 'string'
+                ) {
+                    throw new Error('archive result did not arrive');
+                }
+                expect(result.byteLength).toBeGreaterThan(14 * 1024 * 1024);
+                expect(reply.notes.length).toBe(result.chunkCount);
+                expect(reply.notes.length).toBeGreaterThan(56);
+                const glued = Buffer.concat(
+                    reply.notes.map((note) => Buffer.from(String(note.params.data), 'base64')),
+                );
+                expect(glued.length).toBe(result.byteLength);
+                const { createHash } = await import('node:crypto');
+                expect(createHash('sha256').update(glued).digest('hex')).toBe(result.sha256);
+                client.close();
+            });
+        });
+    }, 30_000);
 
     test('answers 421 when the preview host does not match', async () => {
         await withWorkspace(async (dir) => {

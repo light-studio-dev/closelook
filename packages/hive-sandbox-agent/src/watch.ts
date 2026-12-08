@@ -32,7 +32,8 @@ export function diffSnapshots(
 ): WatchDiff[] {
     const inodeAt = new Map<string, string>();
     for (const [filePath, snap] of next) {
-        inodeAt.set(inodeKey(snap), filePath);
+        // ino 0 is not unique (some filesystems report it for every file).
+        if (snap.ino !== 0) inodeAt.set(inodeKey(snap), filePath);
     }
 
     const removed: string[] = [];
@@ -46,8 +47,19 @@ export function diffSnapshots(
             if (!sameEntry(old, current)) changed.push(filePath);
             continue;
         }
-        const movedTo = inodeAt.get(inodeKey(old));
-        if (movedTo !== undefined && !prev.has(movedTo)) {
+        const movedTo = old.ino === 0 ? undefined : inodeAt.get(inodeKey(old));
+        const moved = movedTo === undefined ? undefined : next.get(movedTo);
+        // A reused inode (delete + create in one poll) is not a rename unless
+        // type, size and mtime all match. Otherwise the sync engine would move
+        // the wrong file.
+        if (
+            movedTo !== undefined &&
+            moved !== undefined &&
+            !prev.has(movedTo) &&
+            old.kind === moved.kind &&
+            old.size === moved.size &&
+            old.mtimeMs === moved.mtimeMs
+        ) {
             renames.push([filePath, movedTo]);
             renameTargets.add(movedTo);
             continue;
@@ -141,7 +153,7 @@ interface LiveWatch {
     native: FSWatcher | null;
     scanning: boolean;
     queued: boolean;
-    onEvent: (event: FsWatchEventParams) => void;
+    onEvent: (event: FsWatchEventParams) => void | Promise<void>;
 }
 
 /**
@@ -160,7 +172,7 @@ export class WatchHub {
         input: string,
         recursive: boolean,
         excludes: string[],
-        onEvent: (event: FsWatchEventParams) => void,
+        onEvent: (event: FsWatchEventParams) => void | Promise<void>,
     ): Promise<string> {
         const located = await this.options.workspace.resolve(input);
         let info: Stats;
@@ -175,11 +187,12 @@ export class WatchHub {
         if (!info.isDirectory() && !info.isFile() && !info.isSymbolicLink()) {
             throw new AgentError('not_found', 'Not found', { path: input });
         }
+        const effectiveExcludes = pollingExcludes(located.relative, excludes);
         const snapshot = await takeSnapshot(
             located.absolute,
             located.relative,
             recursive,
-            excludes,
+            effectiveExcludes,
         );
         this.seq += 1;
         const id = `w${String(this.seq)}`;
@@ -189,7 +202,7 @@ export class WatchHub {
             rootRelative: located.relative,
             rootAbsolute: located.absolute,
             recursive,
-            excludes,
+            excludes: effectiveExcludes,
             snapshot,
             timer: null,
             native: null,
@@ -260,6 +273,7 @@ export class WatchHub {
             return;
         }
         live.scanning = true;
+        const started = Date.now();
         try {
             const next = await takeSnapshot(
                 live.rootAbsolute,
@@ -272,14 +286,17 @@ export class WatchHub {
             );
             live.snapshot = next;
             if (!this.watches.has(live.id)) return;
-            for (const event of events) live.onEvent(event);
+            for (const event of events) await live.onEvent(event);
         } catch (error) {
             console.error('hive-sandbox-agent: watch scan failed', error);
         } finally {
             live.scanning = false;
+            const elapsed = Date.now() - started;
             if (live.queued && this.watches.has(live.id)) {
                 live.queued = false;
-                void this.scan(live);
+                // A scan that already outlasted the interval should not start
+                // another one immediately; the timer will fire again.
+                if (elapsed < this.options.pollMs) void this.scan(live);
             }
         }
     }
@@ -349,6 +366,18 @@ async function walk(
             await walk(childAbsolute, childRelative, watchRoot, recursive, excludes, map);
         }
     }
+}
+
+/** Polling always skips these, even when the caller sends no excludes. */
+const POLL_EXCLUDES = ['node_modules', '.next'] as const;
+
+function pollingExcludes(rootRelative: string, excludes: readonly string[]): string[] {
+    const extra = POLL_EXCLUDES.filter((name) => {
+        if (rootRelative === name) return false;
+        if (rootRelative.startsWith(`${name}/`)) return false;
+        return true;
+    });
+    return [...new Set([...excludes, ...extra])];
 }
 
 function withWatchId(watchId: string, event: WatchDiff): FsWatchEventParams {

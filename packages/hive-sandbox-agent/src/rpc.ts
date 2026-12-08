@@ -16,7 +16,10 @@ export interface MethodContext {
     watches: WatchHub;
     socketId: string;
     config: AgentConfig;
-    notify: <M extends AgentNotificationMethod>(method: M, params: AgentNotificationMap[M]) => void;
+    notify: <M extends AgentNotificationMethod>(
+        method: M,
+        params: AgentNotificationMap[M],
+    ) => Promise<void>;
 }
 
 export type MethodHandler = (params: unknown, ctx: MethodContext) => Promise<unknown>;

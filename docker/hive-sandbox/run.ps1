@@ -45,6 +45,11 @@ if ($LASTEXITCODE -eq 0) {
     exit 1
 }
 
+if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
+    Write-Error "bun is required to bundle the hive-sandbox agent before the image build."
+    exit 1
+}
+
 $RepoRoot = (Resolve-Path (Join-Path $Here "..\..")).Path
 Write-Host "Bundling hive-sandbox agent"
 Push-Location (Join-Path $RepoRoot "packages\hive-sandbox-agent")

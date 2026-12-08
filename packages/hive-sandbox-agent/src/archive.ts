@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
-import { lstat, readdir, readFile, readlink, realpath } from 'node:fs/promises';
+import { once } from 'node:events';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { lstat, mkdtemp, open, readdir, readlink, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { createGzip } from 'node:zlib';
 import type { Stats } from 'node:fs';
 
 import { DEFAULT_ARCHIVE_EXCLUDES } from '@onlook/hive-sandbox-contract';
@@ -11,13 +14,16 @@ import { AgentError, fsErrorCode } from './errors';
 import { isExcluded } from './paths';
 
 const BLOCK = 512;
+/** Uncompressed file bytes. Keeps the temp tar and the agent well under the 2 GB container limit. */
+export const ARCHIVE_INPUT_LIMIT = 512 * 1024 * 1024;
 
 interface TarEntry {
     archivePath: string;
+    absolute: string;
     mtimeSeconds: number;
     mode: number;
     kind: 'file' | 'directory' | 'symlink';
-    data?: Buffer;
+    size: number;
     linkname?: string;
 }
 
@@ -27,34 +33,67 @@ export interface BuiltArchive {
     chunks: Buffer[];
 }
 
+export interface ArchiveSummary {
+    byteLength: number;
+    sha256: string;
+    chunkCount: number;
+}
+
 /**
  * tar.gz of `startRelative` (workspace-relative, '' is the project root).
  * Entry names are relative to that directory. Excludes follow spec 10.2.
  * Symlinks are stored as links and are not followed.
+ * File bytes are streamed into a temp tar, then gzipped in chunks. Callers
+ * receive each gzip chunk and can drop it; the full archive is not kept.
  */
+export async function writeArchive(
+    workspace: Workspace,
+    startRelative: string,
+    excludes: readonly string[] | undefined,
+    chunkBytes: number,
+    writeChunk: (chunk: Buffer) => Promise<void>,
+): Promise<ArchiveSummary> {
+    const plan = await collectEntries(
+        workspace,
+        startRelative,
+        excludes ?? DEFAULT_ARCHIVE_EXCLUDES,
+    );
+    let total = 0;
+    for (const entry of plan) {
+        if (entry.kind === 'file') total += entry.size;
+    }
+    if (total > ARCHIVE_INPUT_LIMIT) {
+        throw new AgentError('internal', 'Archive exceeds 512 MiB');
+    }
+
+    const scratch = await mkdtemp(path.join(tmpdir(), 'hive-archive-'));
+    const tarPath = path.join(scratch, 'project.tar');
+    try {
+        await writeTar(tarPath, plan);
+        return await gzipChunks(tarPath, chunkBytes, writeChunk);
+    } finally {
+        await rm(scratch, { recursive: true, force: true });
+    }
+}
+
+/** Collects chunks. Fine for small trees; the socket path uses `writeArchive`. */
 export async function buildArchive(
     workspace: Workspace,
     startRelative: string,
     excludes: readonly string[] | undefined,
     chunkBytes: number,
 ): Promise<BuiltArchive> {
-    const tokens = excludes ?? DEFAULT_ARCHIVE_EXCLUDES;
-    const entries = await collectEntries(workspace, startRelative, tokens);
-    const tar = encodeTar(entries);
-    const gzip = gzipSync(tar);
     const chunks: Buffer[] = [];
-    if (gzip.length === 0) {
-        chunks.push(Buffer.alloc(0));
-    } else {
-        for (let offset = 0; offset < gzip.length; offset += chunkBytes) {
-            chunks.push(gzip.subarray(offset, Math.min(offset + chunkBytes, gzip.length)));
-        }
-    }
-    return {
-        gzip,
-        sha256: createHash('sha256').update(gzip).digest('hex'),
-        chunks,
-    };
+    const summary = await writeArchive(
+        workspace,
+        startRelative,
+        excludes,
+        chunkBytes,
+        async (chunk) => {
+            chunks.push(chunk);
+        },
+    );
+    return { gzip: Buffer.concat(chunks), chunks, ...summary };
 }
 
 async function collectEntries(
@@ -89,7 +128,7 @@ async function collectEntries(
 
     if (isExcluded(startRelative, excludes)) return entries;
     const name = startRelative === '' ? 'workspace' : path.posix.basename(startRelative);
-    entries.push(await fileEntry(absolute, name, info));
+    entries.push(fileEntry(absolute, name, info));
     return entries;
 }
 
@@ -117,9 +156,11 @@ async function walkDirectory(
             const linkname = await readlink(childAbsolute);
             entries.push({
                 archivePath: childArchive,
+                absolute: childAbsolute,
                 mtimeSeconds: Math.floor(info.mtimeMs / 1000),
                 mode: modeOf(info, 0o777),
                 kind: 'symlink',
+                size: 0,
                 linkname,
             });
             continue;
@@ -127,25 +168,28 @@ async function walkDirectory(
         if (info.isDirectory()) {
             entries.push({
                 archivePath: childArchive,
+                absolute: childAbsolute,
                 mtimeSeconds: Math.floor(info.mtimeMs / 1000),
                 mode: modeOf(info, 0o755),
                 kind: 'directory',
+                size: 0,
             });
             await walkDirectory(childAbsolute, childWorkspace, childArchive, excludes, entries);
             continue;
         }
         if (!info.isFile()) continue;
-        entries.push(await fileEntry(childAbsolute, childArchive, info));
+        entries.push(fileEntry(childAbsolute, childArchive, info));
     }
 }
 
-async function fileEntry(absolute: string, archivePath: string, info: Stats): Promise<TarEntry> {
+function fileEntry(absolute: string, archivePath: string, info: Stats): TarEntry {
     return {
         archivePath,
+        absolute,
         mtimeSeconds: Math.floor(info.mtimeMs / 1000),
         mode: modeOf(info, 0o644),
         kind: 'file',
-        data: await readFile(absolute),
+        size: info.size,
     };
 }
 
@@ -178,28 +222,114 @@ async function followInside(
     }
 }
 
-function encodeTar(entries: TarEntry[]): Buffer {
-    const blocks: Buffer[] = [];
-    for (const entry of entries) {
-        if (entry.kind === 'directory') {
-            blocks.push(
-                header({ ...entry, archivePath: entry.archivePath.replace(/\/$/, '') + '/' }),
-            );
-            continue;
+async function writeTar(tarPath: string, entries: TarEntry[]): Promise<void> {
+    const out = createWriteStream(tarPath);
+    const failed = new Promise<never>((_resolve, reject) => {
+        out.once('error', reject);
+    });
+    const write = async (data: Buffer): Promise<void> => {
+        const finished = Promise.race([
+            new Promise<void>((resolve) => {
+                if (out.write(data)) resolve();
+                else out.once('drain', () => resolve());
+            }),
+            failed,
+        ]);
+        await finished;
+    };
+    try {
+        for (const entry of entries) {
+            if (entry.kind === 'directory') {
+                await write(
+                    header({ ...entry, archivePath: entry.archivePath.replace(/\/$/, '') + '/' }),
+                );
+                continue;
+            }
+            if (entry.kind === 'symlink') {
+                await write(header(entry));
+                continue;
+            }
+            await write(header(entry));
+            await writeFileContents(entry, write);
+            const padding = (BLOCK - (entry.size % BLOCK)) % BLOCK;
+            if (padding > 0) await write(Buffer.alloc(padding));
         }
-        if (entry.kind === 'symlink') {
-            blocks.push(header(entry));
-            continue;
-        }
-        const data = entry.data ?? Buffer.alloc(0);
-        blocks.push(header({ ...entry, data }));
-        blocks.push(data);
-        const padding = (BLOCK - (data.length % BLOCK)) % BLOCK;
-        if (padding > 0) blocks.push(Buffer.alloc(padding));
+        await write(Buffer.alloc(BLOCK));
+        await write(Buffer.alloc(BLOCK));
+        out.end();
+        await Promise.race([once(out, 'finish'), failed]);
+    } catch (error) {
+        out.destroy();
+        throw error;
     }
-    blocks.push(Buffer.alloc(BLOCK));
-    blocks.push(Buffer.alloc(BLOCK));
-    return Buffer.concat(blocks);
+}
+
+async function writeFileContents(
+    entry: TarEntry,
+    write: (data: Buffer) => Promise<void>,
+): Promise<void> {
+    const handle = await open(entry.absolute, 'r');
+    const buf = Buffer.alloc(64 * 1024);
+    let written = 0;
+    try {
+        while (written < entry.size) {
+            const want = Math.min(buf.length, entry.size - written);
+            const { bytesRead } = await handle.read(buf, 0, want, written);
+            if (bytesRead === 0) break;
+            await write(Buffer.from(buf.subarray(0, bytesRead)));
+            written += bytesRead;
+        }
+    } finally {
+        await handle.close();
+    }
+    if (written < entry.size) await write(Buffer.alloc(entry.size - written));
+}
+
+async function gzipChunks(
+    tarPath: string,
+    chunkBytes: number,
+    writeChunk: (chunk: Buffer) => Promise<void>,
+): Promise<ArchiveSummary> {
+    const hash = createHash('sha256');
+    let byteLength = 0;
+    let chunkCount = 0;
+    let carry = Buffer.alloc(0);
+    const emit = async (data: Buffer): Promise<void> => {
+        if (data.length === 0) return;
+        hash.update(data);
+        byteLength += data.length;
+        carry = carry.length === 0 ? Buffer.from(data) : Buffer.concat([carry, data]);
+        while (carry.length >= chunkBytes) {
+            const chunk = Buffer.from(carry.subarray(0, chunkBytes));
+            carry = Buffer.from(carry.subarray(chunkBytes));
+            chunkCount += 1;
+            await writeChunk(chunk);
+        }
+    };
+    const gzip = createGzip({ level: 1 });
+    const input = createReadStream(tarPath);
+    const output = input.pipe(gzip);
+    for await (const piece of output) {
+        await emit(asBuffer(piece));
+    }
+    if (carry.length > 0) {
+        chunkCount += 1;
+        await writeChunk(carry);
+    }
+    if (chunkCount === 0) {
+        chunkCount = 1;
+        await writeChunk(Buffer.alloc(0));
+    }
+    return { byteLength, sha256: hash.digest('hex'), chunkCount };
+}
+
+function asBuffer(piece: unknown): Buffer {
+    if (Buffer.isBuffer(piece)) return piece;
+    if (typeof piece === 'string') return Buffer.from(piece);
+    if (piece instanceof Uint8Array) {
+        return Buffer.from(piece.buffer, piece.byteOffset, piece.byteLength);
+    }
+    throw new AgentError('internal', 'Unexpected gzip chunk');
 }
 
 function header(entry: TarEntry): Buffer {
@@ -211,7 +341,7 @@ function header(entry: TarEntry): Buffer {
     writeOctal(buf, 100, 8, entry.mode);
     writeOctal(buf, 108, 8, 0);
     writeOctal(buf, 116, 8, 0);
-    const size = entry.kind === 'file' ? (entry.data?.length ?? 0) : 0;
+    const size = entry.kind === 'file' ? entry.size : 0;
     writeOctal(buf, 124, 12, size);
     writeOctal(buf, 136, 12, Math.max(0, entry.mtimeSeconds));
     buf.fill(0x20, 148, 156);
