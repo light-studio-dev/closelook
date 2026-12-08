@@ -45,6 +45,14 @@ if ($LASTEXITCODE -eq 0) {
     exit 1
 }
 
+$RepoRoot = (Resolve-Path (Join-Path $Here "..\..")).Path
+Write-Host "Bundling hive-sandbox agent"
+Push-Location (Join-Path $RepoRoot "packages\hive-sandbox-agent")
+bun run bundle
+$bundleExit = $LASTEXITCODE
+Pop-Location
+if ($bundleExit -ne 0) { exit $bundleExit }
+
 Write-Host "Building $Image"
 docker build -t $Image $Here
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

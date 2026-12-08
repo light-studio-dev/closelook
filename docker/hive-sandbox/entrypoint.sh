@@ -1,6 +1,8 @@
 #!/bin/sh
-# Placeholder until the in-container agent (CLOS-8, CLOS-9) replaces this command.
-# Keeps the container up so `docker exec` can run bun install and bun run dev.
+# Refuses to run as root, then execs the container command.
+# The default command is the hive-sandbox agent (file operations and watch).
+# Commands, the dev task, the terminal, and the preview proxy are not in this
+# process yet: pass them as the container command if you need a shell.
 set -eu
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -9,7 +11,8 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 
 if [ "$#" -eq 0 ]; then
-  set -- sleep infinity
+  echo "hive-sandbox: no command given" >&2
+  exit 1
 fi
 
 exec "$@"
