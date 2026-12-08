@@ -23,6 +23,10 @@ if (-not $ProjectDir) {
     Write-Error "Set SANDBOX_PROJECT_DIR to the project directory to mount at /workspace."
     exit 1
 }
+if ($ProjectDir -match "[\r\n]") {
+    Write-Error "SANDBOX_PROJECT_DIR must not contain a newline."
+    exit 1
+}
 if (-not (Test-Path -LiteralPath $ProjectDir -PathType Container)) {
     Write-Error "SANDBOX_PROJECT_DIR is not a directory: $ProjectDir"
     exit 1
@@ -30,6 +34,10 @@ if (-not (Test-Path -LiteralPath $ProjectDir -PathType Container)) {
 
 $ProjectDir = (Resolve-Path -LiteralPath $ProjectDir).Path
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
+# Docker parses --mount as CSV. Quote the whole src=... field so a comma or a
+# quote in the path stays inside that field.
+$srcField = '"' + (("src=$ProjectDir") -replace '"', '""') + '"'
+$MountSpec = "type=bind,$srcField,dst=/workspace"
 
 docker container inspect $Name 1>$null 2>$null
 if ($LASTEXITCODE -eq 0) {
@@ -49,9 +57,12 @@ $runArgs = @(
     "--memory-swap=2g",
     "--security-opt", "no-new-privileges:true",
     "--init",
-    "--mount", "type=bind,src=$ProjectDir,dst=/workspace",
+    "--mount", $MountSpec,
     "-w", "/workspace"
 )
+
+# 3 GiB plus 64 MiB, in 1 KiB blocks. A real 3 GiB cap stays under this.
+$DiskCapKib = 3 * 1024 * 1024 + 64 * 1024
 
 function Report-Disk([string]$State) {
     if ($State -ne "requested") {
@@ -60,7 +71,7 @@ function Report-Disk([string]$State) {
     }
     $line = docker exec $Name df -P / | Select-Object -Last 1
     $kb = ($line -split "\s+")[1]
-    if ($kb -match "^\d+$" -and [int64]$kb -gt 4194304) {
+    if ($kb -match "^\d+$" -and [int64]$kb -gt $DiskCapKib) {
         Write-Host "Disk limit: docker accepted --storage-opt size=3G, but the root filesystem is ${kb}K, so this daemon did not enforce it."
     } elseif ($kb -match "^\d+$") {
         Write-Host "Disk limit: root filesystem is ${kb}K, within the 3 GiB cap."
@@ -68,6 +79,15 @@ function Report-Disk([string]$State) {
         Write-Host "Disk limit: docker accepted --storage-opt size=3G. Could not read the root filesystem size."
     }
     Write-Host "The cap, when it exists, does not cover the bind-mounted /workspace."
+}
+
+function Report-Workspace {
+    $usage = docker exec $Name du -sh /workspace 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0 -and $usage.Trim()) {
+        Write-Host "Workspace: $($usage.Trim())"
+    } else {
+        Write-Host "Workspace: could not measure /workspace. Run: docker exec $Name du -sh /workspace"
+    }
 }
 
 $diskLog = & docker @runArgs --storage-opt size=3G $Image 2>&1 | Out-String
@@ -80,12 +100,20 @@ if ($LASTEXITCODE -eq 0) {
     Write-Host "Disk limit: the daemon rejected --storage-opt size=3G. Starting without it."
     docker rm -f $Name 1>$null 2>$null
     & docker @runArgs $Image
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $retry = $LASTEXITCODE
+    if ($null -eq $retry -or $retry -ne 0) {
+        Write-Host "Failed to start $Name without the disk limit."
+        if ($retry -is [int] -and $retry -ne 0) { exit $retry }
+        exit 1
+    }
 } else {
     Write-Host $diskLog
-    exit $LASTEXITCODE
+    Write-Host "Failed to start $Name."
+    if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    exit 1
 }
 Report-Disk $diskState
+Report-Workspace
 
 Write-Host "Started $Name from $Image. $ProjectDir -> /workspace"
 Write-Host "No host ports are published. next dev stays on 127.0.0.1:3000 inside the container."
