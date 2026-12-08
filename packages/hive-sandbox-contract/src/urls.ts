@@ -24,7 +24,11 @@ export function buildPreviewUrl(sandboxId: string, options: PreviewUrlOptions = 
         throw new Error('Preview URL template must contain {id}');
     }
     const port = options.port ?? HIVE_SANDBOX_DEFAULTS.gatewayPort;
-    return template.replaceAll('{id}', sandboxId).replaceAll('{port}', String(port));
+    const url = template.replaceAll('{id}', sandboxId).replaceAll('{port}', String(port));
+    if (url.includes('{') || url.includes('}')) {
+        throw new Error('Preview URL template has a leftover or malformed placeholder');
+    }
+    return url;
 }
 
 /**

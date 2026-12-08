@@ -135,5 +135,8 @@ export const DEFAULT_BINARY_EXTENSIONS = [
     '.wasm',
 ] as const;
 
-/** DNS label, also safe as a Docker container-name suffix. */
-export const SANDBOX_ID_PATTERN = '^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$';
+/**
+ * Exactly the ids the manager generates: `sbx` plus 8 lowercase hex digits.
+ * `hive-sandbox-` + this id cannot equal the manager container `hive-sandbox-manager`.
+ */
+export const SANDBOX_ID_PATTERN = '^sbx[0-9a-f]{8}$';

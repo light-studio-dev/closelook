@@ -10,7 +10,7 @@
 
 ## 1. Что договариваемся
 
-Три стороны:
+Четыре стороны:
 
 | Сторона | Где живёт в MVP | Как говорит |
 |---|---|---|
@@ -27,7 +27,7 @@
 
 ## 2. Границы MVP
 
-В протоколе есть методы, которые продукт MVP не вызывает. Они помечены в таблице раздела 14 как `later`. Manager отвечает на них **501** `not_implemented`, а не 404: 404 означал бы «песочницы нет».
+В протоколе есть методы, которые продукт MVP не вызывает. Они помечены в таблице раздела 11 как `later`. Manager отвечает на них **501** `not_implemented`, а не 404: 404 означал бы «песочницы нет».
 
 Вне продуктового MVP, методы при этом описаны:
 
@@ -52,8 +52,9 @@
 
 Шаблон превью — `SANDBOX_PREVIEW_BASE_URL`, по умолчанию `http://{id}.sbx.localhost:{port}`.
 
-- `{id}` обязателен. Без него manager не стартует.
+- `{id}` обязателен. Без него `buildPreviewUrl` бросает ошибку, и manager не стартует.
 - `{port}` необязателен. Если он есть, подставляется **порт шлюза**, не порт 3000.
+- Другая конструкция в фигурных скобках (`{foo}`, `{id`, `id}`, `{}`) — тоже ошибка `buildPreviewUrl`: после подстановки `{id}` и `{port}` в строке не должно остаться `{` или `}`.
 - Обе стороны вызывают `buildPreviewUrl` / `buildAgentUrl` из пакета контракта, а не собирают строку сами.
 - `buildAgentUrl` меняет `http` на `ws` и `https` на `wss`, путь заменяет на `/_agent`, query и hash снимает.
 
@@ -129,13 +130,13 @@ Manager сам записывает в контейнер, это не наст�
 
 ## 5. Идентификатор
 
-Manager выдаёт id сам. Формат: префикс `sbx` и 8 шестнадцатеричных символов в нижнем регистре. Регулярка `SANDBOX_ID_PATTERN`:
+Manager выдаёт id сам. Формат ровно `sbx` и 8 шестнадцатеричных символов в нижнем регистре, пример `sbx01234567`. Регулярка `SANDBOX_ID_PATTERN` совпадает с этим форматом и ни с чем шире:
 
 ```text
-^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$
+^sbx[0-9a-f]{8}$
 ```
 
-Id — метка DNS и суффикс имени контейнера. Клиент свой id в create не присылает.
+Id — метка DNS и суффикс имени контейнера. Имя вроде `manager` не проходит, поэтому `hive-sandbox-<id>` не столкнётся с контейнером `hive-sandbox-manager`. Клиент свой id в create не присылает.
 
 ## 6. Аутентификация manager
 
@@ -206,7 +207,7 @@ hs1.<payloadBase64url>.<sigBase64url>
 4. `sid` равен `SANDBOX_ID` этого контейнера. Иначе close `4404`.
 5. `exp + skew >= now` и `iat - skew <= now`. `skew` — `SANDBOX_SESSION_CLOCK_SKEW_SECONDS`.
 
-Открытый сокет по истечении `exp` **не** рвётся. Новый токен клиент берёт повторным `start` (так уже устроен `SessionManager.restartProvider`).
+В MVP открытый сокет по истечении `exp` не рвётся. Новый токен клиент берёт повторным `start` (так уже устроен `SessionManager.restartProvider`). До нескольких пользователей сокет при истечении `exp` нужно закрывать, см. раздел 14.
 
 Токен передаётся query-параметром `token`, потому что браузерный `WebSocket` не ставит заголовок `Authorization`. Небраузерный клиент может вместо этого прислать `Authorization: Bearer <token>`. Если присланы оба, они совпадают. Query в логах шлюза не пишется.
 
@@ -222,7 +223,13 @@ hs1.eyJ2IjoxLCJzaWQiOiJzYngwMTIzNDU2NyIsImlhdCI6MTczMzY4MDAwMCwiZXhwIjoxNzMzNjgz
 
 ### Отчёт активности
 
-Агент шлёт его на `POST /v1/sandboxes/:id/activity` по `SANDBOX_MANAGER_INTERNAL_URL`: при подключении сокета, при отключении и не реже чем раз в `SANDBOX_ACTIVITY_INTERVAL_SECONDS`, пока есть хотя бы один сокет.
+Агент шлёт его на `POST /v1/sandboxes/:id/activity` по `SANDBOX_MANAGER_INTERNAL_URL`:
+
+- один раз, когда шлюз начал слушать, с `activeConnections: 0`, если сокетов ещё нет;
+- при каждом изменении числа сокетов, включая переход в ноль;
+- не реже чем раз в `SANDBOX_ACTIVITY_INTERVAL_SECONDS`, только пока сокетов больше нуля.
+
+Пока сокетов ноль, периодических отчётов нет. Иначе нулевой отчёт раз в минуту сдвигал бы отметку времени, и сон не наступал бы.
 
 Тело:
 
@@ -230,30 +237,33 @@ hs1.eyJ2IjoxLCJzaWQiOiJzYngwMTIzNDU2NyIsImlhdCI6MTczMzY4MDAwMCwiZXhwIjoxNzMzNjgz
 { "at": "2026-12-08T20:15:00.000Z", "activeConnections": 1 }
 ```
 
-Подпись, если нет служебного ключа: заголовок `X-Hive-Sandbox-Signature`, нижний hex HMAC-SHA256 от строки
+Подпись, если нет служебного ключа: заголовок `X-Hive-Sandbox-Signature`, нижний hex HMAC-SHA256. Сообщение — три поля, между ними байт перевода строки `0x0A`. Это не два символа `\` и `n`.
 
 ```text
-<sandboxId>\n<at>\n<activeConnections>
+<sandboxId>
+<at>
+<activeConnections>
 ```
 
 `activeConnections` — десятичное число без ведущих нулей, как в JSON. Ключ HMAC — секрет этой песочницы. `|now - at|` больше skew — 401 `activity_skew`. Подпись не сошлась — 401 `activity_signature`.
 
 Тот же метод принимает `Authorization: Bearer <service key>` без HMAC. Так сервер Closelook может отметить активность сам. Если заголовок Authorization есть и ключ неверный, HMAC уже не смотрится.
 
-Принятый отчёт записывает `lastActivityAt = at`.
+Каждый принятый отчёт записывает `lastActiveConnections` равным присланному `activeConnections` и `lastActivityAt = at`.
 
-Сон: песочница в `running` останавливается, когда с `lastActivityAt` прошло не меньше `SANDBOX_IDLE_TIMEOUT_SECONDS` и последний отчёт сообщил `activeConnections: 0`, либо отчётов не было дольше таймаута. Пока редактор держит сокет, агент шлёт `activeConnections > 0`, и сон не наступает. Явный `POST /sleep` останавливает сразу.
+Сон по простою один и только такой. Песочница в `running` засыпает, когда последний принятый отчёт показал `lastActiveConnections === 0` и с его `lastActivityAt` прошло **больше** `SANDBOX_IDLE_TIMEOUT_SECONDS` (по умолчанию 15 минут). Пока `lastActiveConnections` равен `null` или больше нуля, простой контейнер не останавливает, даже если отчёт давно не приходил. Явный `POST /sleep` останавливает сразу и от этого правила не зависит. `POST /start` ставит `lastActiveConnections` в `null` и `lastActivityAt` в текущее время; следующий нулевой отчёт агента заново запускает отсчёт.
 
 ## 8. Жизненный цикл
 
-Состояния `SandboxPhase`: `creating`, `starting`, `running`, `sleeping`, `deleted`, `error`.
+Состояния `SandboxPhase`: `starting`, `running`, `sleeping`, `deleted`, `error`. Отдельной фазы `creating` нет: `POST /v1/sandboxes` создаёт контейнер и сразу отвечает `starting` или `running`.
 
 ```text
 create → starting → running
-running → sleeping     после простоя или POST /sleep (docker stop, запись и папка живы)
+running → sleeping     последний отчёт с 0 соединений и прошло больше 15 минут, либо POST /sleep
 sleeping → running     POST /start (docker start)
 running → running      POST /start другой песочницы: текущая уходит в sleeping, новая запускается
 running|sleeping → deleted   DELETE: контейнер удалён, запись manager удалена, папка хоста на месте
+starting|error → deleted     DELETE до перехода в running
 ```
 
 `POST /start` возвращает ответ, когда шлюз уже принимает соединения. `dev.state` при этом может быть `starting`: идёт `bun install` или подъём `next dev`.
@@ -332,12 +342,17 @@ running|sleeping → deleted   DELETE: контейнер удалён, запи
   "createdAt": "2026-12-08T20:00:00.000Z",
   "updatedAt": "2026-12-08T20:10:00.000Z",
   "lastActivityAt": "2026-12-08T20:10:00.000Z",
+  "lastActiveConnections": 1,
   "limits": { "cpus": 1, "memoryMb": 2048, "diskMb": 3072, "diskLimitEnforced": true },
   "dev": { "taskId": "dev", "state": "running", "port": 3000 }
 }
 ```
 
-`dev.state`: `idle`, `starting`, `running`, `stopped`, `error`.
+`updatedAt` — ISO-8601 последнего изменения записи manager: фаза, `dev`, лимиты, `lastActivityAt`, `lastActiveConnections`. Это не время правки файла в проекте.
+
+`lastActiveConnections` — число из последнего принятого отчёта активности. До первого отчёта поле равно `null`. `lastActivityAt` — время этого отчёта, тоже `null`, пока отчёта не было.
+
+`dev.state` совпадает с `TaskState` агента: `idle`, `starting`, `running`, `stopped`, `error`. Пока идёт `bun install` или `next dev` ещё не слушает порт, и `GET`, и `task.get` с id `dev` возвращают `starting`. Когда порт принял соединение — `running`. Ошибка установки — `error`.
 
 ### `POST /v1/sandboxes/:id/start`
 
@@ -398,6 +413,7 @@ running|sleeping → deleted   DELETE: контейнер удалён, запи
 {
   "id": "sbx01234567",
   "lastActivityAt": "2026-12-08T20:15:00.000Z",
+  "lastActiveConnections": 0,
   "status": "running"
 }
 ```
@@ -570,6 +586,8 @@ running|sleeping → deleted   DELETE: контейнер удалён, запи
 
 `sha256` считается по склеенным байтам gzip, не по tar внутри. Клиент склеивает куски, сверяет хеш и распаковывает tar.gz. `Provider.downloadFiles` из этого делает blob-URL и возвращает его в поле `url`. Sync engine этот метод для первичной загрузки **не** вызывает: он обходит `fs.list` и `fs.read`.
 
+Кнопка скачивания в `sandbox/index.ts` сохраняет файл как `<имя>-<время>.zip`. Архив протокола — tar.gz, не zip. Как назвать файл и нужно ли перепаковывать, решает T9. До этого провайдер не должен отдавать gzip-байты под именем `.zip`.
+
 `fs.watch` — `{ path, recursive?, excludes? }`. Без `excludes` агент ничего не прячет: sync engine присылает свой список. Result `{ "watchId": "w1" }`.
 
 Событие `fs.watch.event`:
@@ -595,7 +613,7 @@ running|sleeping → deleted   DELETE: контейнер удалён, запи
 
 В MVP одна задача, id `dev`. Другой id — `task_not_found`.
 
-`task.get` → `{ id, name, command, state }`. `state`: `idle`, `running`, `stopped`, `error`. `command` — фактическая строка `SANDBOX_DEV_COMMAND`.
+`task.get` → `{ id, name, command, state }`. `state` — тот же `TaskState`, что и `dev.state` у manager: `idle`, `starting`, `running`, `stopped`, `error`. Пока выполняется `bun install` и пока процесс `dev` ещё не слушает порт, `task.get` возвращает `starting`. `command` — фактическая строка `SANDBOX_DEV_COMMAND`, даже в `starting`, когда процесс ещё не запущен.
 
 `task.open` → `{ output }` — хвост лога не длиннее `SANDBOX_TASK_LOG_BYTES`, чтобы панель сервера после переподключения показала историю. Дальше идут уведомления `task.output` `{ id, data }`. Куски могут содержать ANSI.
 
@@ -702,9 +720,9 @@ running|sleeping → deleted   DELETE: контейнер удалён, запи
 
 3. **`CreateSessionOutput` пустой.** Фактически браузер получает сессию CodeSandbox (`SandboxBrowserSession`), потому что `CodesandboxCreateSessionOutput` её расширяет. Для hive tRPC `sandbox.start` возвращает `HiveSandboxSession`. Менять роутер — задача T9, не T1.
 
-4. **Форк — это `createProject`, а не отдельный метод.** `sandbox.fork`, форк проекта и создание ветки вызывают `CodesandboxProvider.createProject` с `source: 'template'` и id исходной песочницы. Отдельного fork в `Provider` нет. Дизайн в разделе 5.1 рисует операцию `fork` и относит её на «позже», а в тексте про ветки говорит, что кнопка в MVP не используется. Контракт оставляет `POST /fork` с ответом 501. Создание демо-проекта идёт через `POST /v1/sandboxes` и bind mount, без копирования шаблона CodeSandbox.
+4. **Форк — это `createProject`, а не отдельный метод.** `sandbox.fork`, форк проекта и создание ветки вызывают `CodesandboxProvider.createProject` с `source: 'template'` и id исходной песочницы. Отдельного fork в `Provider` нет. Дизайн в разделе 5.1 рисует операцию `fork` и относит её на «позже», а в тексте про ветки говорит, что кнопка в MVP не используется. Контракт оставляет `POST /fork` с ответом 501. Создание демо-проекта идёт через `POST /v1/sandboxes` и bind mount, без копирования шаблона CodeSandbox. T9 не должен проводить сегодняшние вызовы форка через этот create: он не копирует папку, а подключает ту же `SANDBOX_PROJECT_DIR`. Пока форка нет, эти места остаются на CodeSandbox либо получают явную ошибку.
 
-5. **Первичная синхронизация не скачивает архив.** Дизайн в 5.2 хочет `fs.archive` для первой выгрузки. `sync-engine.ts` обходит каталоги `listFiles` и читает файлы по одному. `downloadFiles` используется только кнопкой «скачать проект» и у CodeSandbox возвращает URL на несколько минут. В v1 архив есть и обслуживает эту кнопку (провайдер собирает blob-URL). Перевод sync engine на архив потребовал бы правки вызывающего кода, это не T1 и не обязательная часть T9.
+5. **Первичная синхронизация не скачивает архив. Кнопка скачивания ждёт zip.** Дизайн в 5.2 хочет `fs.archive` для первой выгрузки. `sync-engine.ts` обходит каталоги `listFiles` и читает файлы по одному. `downloadFiles` используется только кнопкой «скачать проект» (`SandboxManager.downloadFiles`) и у CodeSandbox возвращает URL. Имя файла UI задаёт как `.zip`. Протокол отдаёт tar.gz. T9 выбирает одно: переименовать скачивание в `.tar.gz` или собрать zip на стороне провайдера. До этого выбора байты gzip не отдаются под расширением `.zip`. Перевод sync engine на архив — отдельная правка вызывающего кода, не обязательная часть T9.
 
 6. **Архив в v1 — куски base64 в JSON, не бинарные кадры.** Набросок в разделе 5.3 говорит «tar.gz потоком». Поток сохранён как последовательность `fs.archive.chunk`, но кадры текстовые, чтобы типы описывали весь канал.
 
@@ -744,3 +762,14 @@ running|sleeping → deleted   DELETE: контейнер удалён, запи
 6. **Сон через активность агента.** Дизайн не описывает канал «агент → manager». Контракт выбрал подписанный `POST /activity` и публикацию порта manager только на `127.0.0.1` хоста. Если нужен буквальный bind процесса на `127.0.0.1` и внутри контейнера, канал активности придётся заменить.
 7. **`stopProject` → `DELETE`.** После такого вызова песочницу нельзя разбудить, в отличие от `shutdown` CodeSandbox. UI этот метод сейчас не вызывает. Если ожидается поведение «остановить, но потом открыть», для этого уже есть `sleep`.
 8. **`GitManager.getStatus` и `Object.keys`.** Чинить в T9 вместе с провайдером или оставить до отдельного бага — на типы агента не влияет, на список файлов в UI влияет.
+9. **Архив и форк, которые T9 обязан закрыть.** Архив протокола — tar.gz, а UI сохраняет скачивание как `.zip` (расхождение 5). Форк сегодня идёт через `createProject`, а `POST /v1/sandboxes` папку не копирует (расхождение 4). Оба места решаются в T9, не молчаливой подстановкой create или сменой расширения.
+
+## 14. Обязательно до нескольких пользователей или деплоя
+
+В MVP этого нет, и код сейчас не пишется. Доступ другим людям и выкладка на сервер без этих пунктов не начинаются.
+
+1. **Проверка `Origin` на `/_agent`.** Апгрейд WebSocket принимается только с origin редактора. Иначе страница на превью, открытая у пользователя, может сама подключиться к агенту, если токен утёк в тот же браузер.
+2. **Закрытие сокета при `exp`.** Сейчас открытое соединение живёт после срока токена. До нескольких пользователей агент закрывает сокет, когда `exp` прошёл, и клиент берёт новый токен через `start`.
+3. **Проверка `exp - iat <= TTL`.** Помимо `exp` в будущем и `iat` не из будущего, агент отвергает токен, у которого срок длиннее `SANDBOX_SESSION_TTL_SECONDS` плюс допуск часов. Иначе секрет, оказавшийся у процесса в контейнере, подписывает токен на годы.
+4. **Отзыв токена.** `sleep`, `DELETE`, смена секрета и явный отзыв делают уже выпущенные токены недействительными, а не только дожидаются `exp`.
+5. **Секрет читается кодом проекта.** `SANDBOX_SESSION_SECRET` лежит в окружении контейнера. `next dev` и любой скрипт в `/workspace` могут его прочитать и подписать токен или отчёт активности. До других пользователей секрет нельзя оставлять доступным процессу проекта: отдельный пользователь агента без этого окружения, либо проверка токена не секретом из контейнера.

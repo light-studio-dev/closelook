@@ -1,3 +1,4 @@
+import type { TaskState } from './agent';
 import type { HIVE_SANDBOX_DEFAULTS } from './config';
 import type { ManagerErrorBody } from './errors';
 import type { HiveSandboxSession } from './session';
@@ -19,9 +20,10 @@ export const MANAGER_ROUTES = {
 
 export type ManagerRoute = (typeof MANAGER_ROUTES)[keyof typeof MANAGER_ROUTES];
 
-export type SandboxPhase = 'creating' | 'starting' | 'running' | 'sleeping' | 'deleted' | 'error';
+export type SandboxPhase = 'starting' | 'running' | 'sleeping' | 'deleted' | 'error';
 
-export type DevTaskState = 'idle' | 'starting' | 'running' | 'stopped' | 'error';
+/** Same union as the agent `TaskState`, including `starting`. */
+export type DevTaskState = TaskState;
 
 export interface SandboxLimits {
     cpus: number;
@@ -48,8 +50,15 @@ export interface SandboxState {
     previewUrl: string;
     agentUrl: string;
     createdAt: string;
+    /** ISO-8601. Last change to this manager record, not a project-file mtime. */
     updatedAt: string;
+    /** ISO-8601 time of the activity report that `lastActiveConnections` came from. */
     lastActivityAt: string | null;
+    /**
+     * `activeConnections` from the latest accepted activity report.
+     * `null` until that first report. Idle sleep uses this, not a missing report.
+     */
+    lastActiveConnections: number | null;
     limits: SandboxLimits;
     dev: SandboxDevState;
 }
@@ -122,6 +131,7 @@ export interface ActivityReportRequest {
 export interface ActivityReportResponse {
     id: string;
     lastActivityAt: string;
+    lastActiveConnections: number;
     status: SandboxPhase;
 }
 

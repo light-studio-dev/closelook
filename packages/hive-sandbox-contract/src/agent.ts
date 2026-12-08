@@ -181,7 +181,8 @@ export interface TaskGetParams {
     id: TaskId;
 }
 
-export type TaskState = 'idle' | 'running' | 'stopped' | 'error';
+/** Shared with `DevTaskState`. `starting` covers `bun install` and dev boot before the port listens. */
+export type TaskState = 'idle' | 'starting' | 'running' | 'stopped' | 'error';
 
 export interface TaskInfo {
     id: string;
