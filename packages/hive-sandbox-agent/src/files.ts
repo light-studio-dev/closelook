@@ -132,6 +132,13 @@ async function realTargetInside(
     try {
         real = await realpath(absolute);
     } catch (error) {
+        if (fsErrorCode(error) === 'ENOENT') {
+            const link = await readlink(absolute);
+            const lexical = path.resolve(path.dirname(absolute), link);
+            if (!workspace.contains(lexical)) {
+                throw new AgentError('forbidden_path', 'Path escapes workspace', { path: input });
+            }
+        }
         throw mapFsError(error, input);
     }
     if (!workspace.contains(real)) {
@@ -483,6 +490,7 @@ async function removeTempsIn(directory: string): Promise<void> {
         return;
     }
     for (const name of names) {
+        if (name === 'node_modules') continue;
         const absolute = path.join(directory, name);
         let info: Stats;
         try {

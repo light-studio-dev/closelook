@@ -55,9 +55,14 @@ export function isInsideRoot(root: string, candidate: string): boolean {
     return !relative.split(path.sep).includes('..');
 }
 
-/** Atomic writes use this suffix. Listings, watches and archives skip these names. */
+/**
+ * Names the agent creates for an atomic write: `.{basename}.{12 hex}.hive-tmp`.
+ * A user file such as `notes.hive-tmp` does not match.
+ */
+const HIVE_TEMP_NAME = /^\..+\.[0-9a-f]{12}\.hive-tmp$/;
+
 export function isHiveTempName(name: string): boolean {
-    return name.startsWith('.hive-tmp') || name.endsWith('.hive-tmp');
+    return HIVE_TEMP_NAME.test(name);
 }
 
 export function toFsPath(root: string, relative: string): string {

@@ -98,6 +98,18 @@ describe('write', () => {
         });
     });
 
+    test('a dangling symlink that points outside is forbidden', async () => {
+        await withWorkspace(async (dir) => {
+            const workspace = await Workspace.open(dir);
+            await symlink('/no/such/outside', path.join(dir, 'dangling'));
+            const error = await rejection(() =>
+                writeWorkspaceFile(workspace, 'dangling', Buffer.from('x'), true),
+            );
+            expect(error).toBeInstanceOf(AgentError);
+            expect((error as AgentError).reason).toBe('forbidden_path');
+        });
+    });
+
     test('keeps the existing file mode', async () => {
         await withWorkspace(async (dir) => {
             const workspace = await Workspace.open(dir);
@@ -114,20 +126,43 @@ describe('write', () => {
 });
 
 describe('hive temp files', () => {
+    test('leaves a user file named notes.hive-tmp in place', async () => {
+        await withWorkspace(async (dir) => {
+            await writeFile(path.join(dir, 'notes.hive-tmp'), 'mine');
+            await mkdir(path.join(dir, 'node_modules'), { recursive: true });
+            await writeFile(path.join(dir, 'node_modules', '.pkg.0123456789ab.hive-tmp'), 'dep');
+            await writeFile(path.join(dir, '.page.0123456789ab.hive-tmp'), 'stale');
+            await removeStaleHiveTemps(dir);
+            expect(await readFile(path.join(dir, 'notes.hive-tmp'), 'utf8')).toBe('mine');
+            expect(
+                await readFile(
+                    path.join(dir, 'node_modules', '.pkg.0123456789ab.hive-tmp'),
+                    'utf8',
+                ),
+            ).toBe('dep');
+            const gone = await rejection(() =>
+                readFile(path.join(dir, '.page.0123456789ab.hive-tmp'), 'utf8'),
+            );
+            expect(gone).toBeInstanceOf(Error);
+        });
+    });
+
     test('startup deletes them, and list and archive hide them', async () => {
         await withWorkspace(async (dir) => {
             await mkdir(path.join(dir, 'nested'), { recursive: true });
             await writeFile(path.join(dir, 'keep.txt'), 'keep');
-            await writeFile(path.join(dir, 'nested', '.keep.ab.hive-tmp'), 'stale');
+            await writeFile(path.join(dir, 'nested', '.keep.abcdef012345.hive-tmp'), 'stale');
             const workspace = await Workspace.open(dir);
             const listed = await listWorkspaceDirectory(workspace, 'nested');
-            expect(listed.files.map((entry) => entry.name)).not.toContain('.keep.ab.hive-tmp');
+            expect(listed.files.map((entry) => entry.name)).not.toContain(
+                '.keep.abcdef012345.hive-tmp',
+            );
             const built = await buildArchive(workspace, '', [], 1024);
             expect(gunzipSync(built.gzip).toString('utf8')).not.toContain('hive-tmp');
             expect(gunzipSync(built.gzip).toString('utf8')).toContain('keep.txt');
             await removeStaleHiveTemps(workspace.root);
             const gone = await rejection(() =>
-                readFile(path.join(dir, 'nested', '.keep.ab.hive-tmp'), 'utf8'),
+                readFile(path.join(dir, 'nested', '.keep.abcdef012345.hive-tmp'), 'utf8'),
             );
             expect(gone).toBeInstanceOf(Error);
             expect(await readFile(path.join(dir, 'keep.txt'), 'utf8')).toBe('keep');
