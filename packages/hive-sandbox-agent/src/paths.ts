@@ -55,6 +55,11 @@ export function isInsideRoot(root: string, candidate: string): boolean {
     return !relative.split(path.sep).includes('..');
 }
 
+/** Atomic writes use this suffix. Listings, watches and archives skip these names. */
+export function isHiveTempName(name: string): boolean {
+    return name.startsWith('.hive-tmp') || name.endsWith('.hive-tmp');
+}
+
 export function toFsPath(root: string, relative: string): string {
     if (relative === '') return root;
     return path.join(root, ...relative.split('/'));

@@ -11,7 +11,7 @@ import { DEFAULT_ARCHIVE_EXCLUDES } from '@onlook/hive-sandbox-contract';
 
 import type { Workspace } from './paths';
 import { AgentError, fsErrorCode } from './errors';
-import { isExcluded } from './paths';
+import { isExcluded, isHiveTempName } from './paths';
 
 const BLOCK = 512;
 /** Uncompressed file bytes. Keeps the temp tar and the agent well under the 2 GB container limit. */
@@ -143,7 +143,7 @@ async function walkDirectory(
     for (const name of names) {
         const childWorkspace = workspaceRelative === '' ? name : `${workspaceRelative}/${name}`;
         const childArchive = archiveRelative === '' ? name : `${archiveRelative}/${name}`;
-        if (isExcluded(childWorkspace, excludes)) continue;
+        if (isHiveTempName(name) || isExcluded(childWorkspace, excludes)) continue;
         const childAbsolute = path.join(absolute, name);
         let info: Stats;
         try {

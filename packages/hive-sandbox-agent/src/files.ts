@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import {
+    chmod,
     copyFile,
     lstat,
     mkdir,
@@ -28,6 +29,7 @@ import type {
 import type { Workspace } from './paths';
 import { decodeBase64, isBinaryFile } from './binary';
 import { AgentError, fsErrorCode, mapFsError } from './errors';
+import { isHiveTempName } from './paths';
 
 export async function readWorkspaceFile(
     workspace: Workspace,
@@ -63,7 +65,32 @@ export async function writeWorkspaceFile(
     overwrite: boolean,
 ): Promise<FsOkResult> {
     const located = await workspace.resolve(input);
-    const parent = path.dirname(located.absolute);
+    let destination = located.absolute;
+    let existingMode: number | undefined;
+    try {
+        const existing = await lstat(located.absolute);
+        if (existing.isSymbolicLink()) {
+            const real = await realTargetInside(workspace, located.absolute, input);
+            const followed = await stat(real);
+            if (followed.isDirectory()) {
+                throw new AgentError('not_a_file', 'Not a file', { path: input });
+            }
+            if (!overwrite)
+                throw new AgentError('already_exists', 'Already exists', { path: input });
+            destination = real;
+            existingMode = followed.mode & 0o777;
+        } else if (existing.isDirectory()) {
+            throw new AgentError('not_a_file', 'Not a file', { path: input });
+        } else {
+            if (!overwrite)
+                throw new AgentError('already_exists', 'Already exists', { path: input });
+            existingMode = existing.mode & 0o777;
+        }
+    } catch (error) {
+        if (error instanceof AgentError) throw error;
+        if (fsErrorCode(error) !== 'ENOENT') throw mapFsError(error, input);
+    }
+    const parent = path.dirname(destination);
     let parentInfo: Stats;
     try {
         parentInfo = await lstat(parent);
@@ -74,27 +101,18 @@ export async function writeWorkspaceFile(
         throw new AgentError('not_a_directory', 'Not a directory', { path: input });
     }
     try {
-        const existing = await lstat(located.absolute);
-        if (await isDirectory(existing, located.absolute, input, workspace)) {
-            throw new AgentError('not_a_file', 'Not a file', { path: input });
-        }
-        if (!overwrite) throw new AgentError('already_exists', 'Already exists', { path: input });
-    } catch (error) {
-        if (error instanceof AgentError) throw error;
-        if (fsErrorCode(error) !== 'ENOENT') throw mapFsError(error, input);
-    }
-    try {
         if (!overwrite) {
-            await writeFile(located.absolute, bytes, { flag: 'wx' });
+            await writeFile(destination, bytes, { flag: 'wx' });
             return { ok: true };
         }
         const temporary = path.join(
             parent,
-            `.${path.basename(located.absolute)}.${randomBytes(6).toString('hex')}.hive-tmp`,
+            `.${path.basename(destination)}.${randomBytes(6).toString('hex')}.hive-tmp`,
         );
         try {
             await writeFile(temporary, bytes, { flag: 'wx' });
-            await rename(temporary, located.absolute);
+            if (existingMode !== undefined) await chmod(temporary, existingMode);
+            await rename(temporary, destination);
         } catch (error) {
             await unlink(temporary).catch(() => undefined);
             throw error;
@@ -103,6 +121,23 @@ export async function writeWorkspaceFile(
         throw mapFsError(error, input);
     }
     return { ok: true };
+}
+
+async function realTargetInside(
+    workspace: Workspace,
+    absolute: string,
+    input: string,
+): Promise<string> {
+    let real: string;
+    try {
+        real = await realpath(absolute);
+    } catch (error) {
+        throw mapFsError(error, input);
+    }
+    if (!workspace.contains(real)) {
+        throw new AgentError('forbidden_path', 'Path escapes workspace', { path: input });
+    }
+    return real;
 }
 
 export function encodeWriteBytes(type: 'text' | 'binary', content: string): Buffer {
@@ -146,7 +181,7 @@ export async function listWorkspaceDirectory(
     }
     const files: FsListResult['files'] = [];
     for (const name of names) {
-        if (name === '.' || name === '..') continue;
+        if (name === '.' || name === '..' || isHiveTempName(name)) continue;
         const child = path.join(located.absolute, name);
         let childInfo: Stats;
         try {
@@ -167,10 +202,11 @@ export async function renameWorkspacePath(
 ): Promise<FsOkResult> {
     const from = await workspace.resolve(oldInput);
     const to = await workspace.resolve(newInput);
+    await lstatOrThrow(from.absolute, oldInput);
+    if (from.relative === to.relative) return { ok: true };
     if (pathsOverlap(from.relative, to.relative)) {
         throw new AgentError('conflict', 'Source and target overlap', { path: newInput });
     }
-    await lstatOrThrow(from.absolute, oldInput);
     try {
         await lstat(to.absolute);
         throw new AgentError('already_exists', 'Already exists', { path: newInput });
@@ -197,7 +233,7 @@ export async function copyWorkspacePath(
     const source = await workspace.resolve(sourceInput);
     const target = await workspace.resolve(targetInput);
     const sourceInfo = await lstatOrThrow(source.absolute, sourceInput);
-    if (pathsOverlap(source.relative, target.relative)) {
+    if (source.relative === target.relative || pathsOverlap(source.relative, target.relative)) {
         throw new AgentError('conflict', 'Source and target overlap', { path: targetInput });
     }
     if (sourceInfo.isDirectory() && !sourceInfo.isSymbolicLink() && !recursive) {
@@ -427,11 +463,43 @@ async function exists(absolute: string): Promise<boolean> {
     }
 }
 
-/** True when the paths are the same or one contains the other. */
+/** True when one path contains the other. The same path is not an overlap. */
 function pathsOverlap(source: string, target: string): boolean {
-    if (source === target) return true;
+    if (source === target) return false;
     if (source === '' || target === '') return true;
     return target.startsWith(`${source}/`) || source.startsWith(`${target}/`);
+}
+
+/** Deletes leftover atomic-write files under the workspace. Does not follow symlinks. */
+export async function removeStaleHiveTemps(root: string): Promise<void> {
+    await removeTempsIn(root);
+}
+
+async function removeTempsIn(directory: string): Promise<void> {
+    let names: string[];
+    try {
+        names = await readdir(directory);
+    } catch {
+        return;
+    }
+    for (const name of names) {
+        const absolute = path.join(directory, name);
+        let info: Stats;
+        try {
+            info = await lstat(absolute);
+        } catch {
+            continue;
+        }
+        if (isHiveTempName(name)) {
+            if (info.isDirectory() && !info.isSymbolicLink()) {
+                await rm(absolute, { recursive: true, force: true }).catch(() => undefined);
+            } else {
+                await unlink(absolute).catch(() => undefined);
+            }
+            continue;
+        }
+        if (info.isDirectory() && !info.isSymbolicLink()) await removeTempsIn(absolute);
+    }
 }
 
 function toStat(info: Stats, isSymlink: boolean): FsStatResult {

@@ -6,6 +6,7 @@ import type { OutboundMessage, RpcRouter } from './rpc';
 import { ActivityReporter, disabledActivity } from './activity';
 import { FORBIDDEN_LISTEN_PORTS, resolveConfig } from './config';
 import { AgentError } from './errors';
+import { removeStaleHiveTemps } from './files';
 import { registerFileMethods } from './methods';
 import { Workspace } from './paths';
 import { createRouter } from './rpc';
@@ -59,6 +60,7 @@ type SocketData = RejectedSocket | AcceptedSocket;
 export async function startAgent(options: StartAgentOptions): Promise<RunningAgent> {
     const config = resolveConfig(options.config);
     const workspace = await Workspace.open(config.workspaceDir);
+    await removeStaleHiveTemps(workspace.root);
     const watches = new WatchHub({
         workspace,
         polling: config.watchPolling,
@@ -176,6 +178,10 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                 try {
                     await done;
                 } catch (error) {
+                    if (state.closed || isClientDisconnect(error)) {
+                        console.error('hive-sandbox-agent: client disconnected during a request');
+                        return;
+                    }
                     console.error('hive-sandbox-agent: request failed', error);
                     try {
                         ws.close(1011, 'Send failed');
@@ -324,6 +330,15 @@ function waitForBuffer(ws: SocketSink, state: AcceptedSocket, limit: number): Pr
         }, 30_000);
         state.drain = onDrain;
     });
+}
+
+function isClientDisconnect(error: unknown): boolean {
+    if (error instanceof AgentError && error.message === 'WebSocket closed') return true;
+    if (typeof error === 'object' && error !== null && 'code' in error) {
+        const code = error.code;
+        return code === 'ECONNRESET' || code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED';
+    }
+    return false;
 }
 
 function requestId(raw: string): string | null {

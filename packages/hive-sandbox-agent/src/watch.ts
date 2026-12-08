@@ -7,7 +7,7 @@ import type { FsWatchEventParams } from '@onlook/hive-sandbox-contract';
 
 import type { Workspace } from './paths';
 import { AgentError, fsErrorCode } from './errors';
-import { isExcluded } from './paths';
+import { isExcluded, isHiveTempName } from './paths';
 
 export type WatchDiff =
     | { type: 'add' | 'change' | 'remove'; paths: string[] }
@@ -352,7 +352,7 @@ async function walk(
     if (!descendChildren) return;
     for (const name of names) {
         const childRelative = relative === '' ? name : `${relative}/${name}`;
-        if (isExcluded(childRelative, excludes)) continue;
+        if (isHiveTempName(name) || isExcluded(childRelative, excludes)) continue;
         const childAbsolute = path.join(absolute, name);
         let info: Stats;
         try {

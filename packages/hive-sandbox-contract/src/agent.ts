@@ -115,6 +115,10 @@ export interface FsArchiveChunkParams {
 export interface FsWatchParams {
     path: string;
     recursive?: boolean;
+    /**
+     * Extra names to hide. `node_modules` and `.next` are always hidden,
+     * even when this list is omitted. `fs.list` does not apply that floor.
+     */
     excludes?: string[];
 }
 
