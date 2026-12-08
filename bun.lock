@@ -417,6 +417,16 @@
         "typescript": "^5.5.4",
       },
     },
+    "packages/hive-sandbox-contract": {
+      "name": "@onlook/hive-sandbox-contract",
+      "version": "0.0.0",
+      "devDependencies": {
+        "@onlook/eslint": "*",
+        "@onlook/typescript": "*",
+        "eslint": "^9.0.0",
+        "typescript": "^5.5.4",
+      },
+    },
     "packages/image-server": {
       "name": "@onlook/image-server",
       "version": "0.0.0",
@@ -1413,6 +1423,8 @@
     "@onlook/github": ["@onlook/github@workspace:packages/github"],
 
     "@onlook/growth": ["@onlook/growth@workspace:packages/growth"],
+
+    "@onlook/hive-sandbox-contract": ["@onlook/hive-sandbox-contract@workspace:packages/hive-sandbox-contract"],
 
     "@onlook/image-server": ["@onlook/image-server@workspace:packages/image-server"],
 
