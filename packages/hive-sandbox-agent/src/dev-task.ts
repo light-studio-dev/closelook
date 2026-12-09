@@ -9,7 +9,7 @@ import type { Workspace } from './paths';
 import type { ShellHandle } from './proc';
 import { AgentError } from './errors';
 import { OutputBuffer } from './output-buffer';
-import { probePort, spawnShell, waitForPortQuiet } from './proc';
+import { listensOnPort, spawnShell, waitForPortQuiet } from './proc';
 import { scrubEnv } from './scrub';
 import { publishChunks, Subscribers } from './subscribers';
 
@@ -142,15 +142,13 @@ export class DevTask {
         const tick = (): void => {
             this.poll = null;
             if (generation !== this.generation || this.handle !== handle) return;
-            void probePort(this.config.devPort).then((open) => {
-                if (generation !== this.generation || this.handle !== handle) return;
-                if (open) {
-                    this.state = 'running';
-                    return;
-                }
-                this.poll = setTimeout(tick, 150);
-                this.poll.unref();
-            });
+            const pid = handle.pid;
+            if (pid !== undefined && listensOnPort(pid, this.config.devPort)) {
+                this.state = 'running';
+                return;
+            }
+            this.poll = setTimeout(tick, 150);
+            this.poll.unref();
         };
         tick();
     }

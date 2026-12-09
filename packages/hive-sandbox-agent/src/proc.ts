@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { connect as connectTcp } from 'node:net';
 import type { Readable } from 'node:stream';
 
@@ -8,6 +8,8 @@ import { scrubEnv } from './scrub';
 
 /** setTimeout cannot schedule past 2^31 - 1 ms; a larger delay fires immediately. */
 const MAX_TIMEOUT_MS = 2_147_483_647;
+/** After the shell exits, keep reading so a background writer cannot hold the RPC. */
+const DRAIN_GRACE_MS = 100;
 
 const SIGNALS: Record<string, number> = {
     SIGHUP: 1,
@@ -24,7 +26,10 @@ export function delay(ms: number): Promise<void> {
 }
 
 export interface ShellOptions {
+    /** Shell string for `/bin/sh -lc`. Ignored when `argv` is set. */
     command: string;
+    /** Spawn this argv directly, with no shell. Used for `git`. */
+    argv?: string[];
     cwd: string;
     /** Copied and stripped of `SANDBOX_SESSION_SECRET` before the child starts. */
     env: NodeJS.ProcessEnv;
@@ -71,7 +76,13 @@ export function spawnShell(options: ShellOptions): ShellHandle {
         resolveExit(code);
     };
 
-    const child = spawn('/bin/sh', ['-lc', options.command], {
+    const argv = options.argv ?? ['/bin/sh', '-lc', options.command];
+    const program = argv[0];
+    if (program === undefined) {
+        finish(127);
+        return deadHandle(stdout, output, exited);
+    }
+    const child = spawn(program, argv.slice(1), {
         cwd: options.cwd,
         env,
         detached: true,
@@ -83,6 +94,7 @@ export function spawnShell(options: ShellOptions): ShellHandle {
     const pending: Array<{ decoder: TextDecoder; chunk: Buffer; recordStdout: boolean }> = [];
     let pumping = false;
     let stopped = false;
+    let finishing = false;
     let chain: Promise<void> = Promise.resolve();
 
     const resume = (): void => {
@@ -92,7 +104,7 @@ export function spawnShell(options: ShellOptions): ShellHandle {
     };
 
     const drainPending = async (): Promise<void> => {
-        while (pending.length > 0 && !stopped) {
+        while (pending.length > 0) {
             const item = pending.shift();
             if (item === undefined) break;
             const text = item.decoder.decode(item.chunk, { stream: true });
@@ -118,6 +130,7 @@ export function spawnShell(options: ShellOptions): ShellHandle {
     };
 
     const enqueue = (decoder: TextDecoder, chunk: Buffer, recordStdout: boolean): void => {
+        if (finishing) return;
         pending.push({ decoder, chunk, recordStdout });
         child.stdout.pause();
         child.stderr.pause();
@@ -131,53 +144,80 @@ export function spawnShell(options: ShellOptions): ShellHandle {
         enqueue(errDecoder, chunk, false);
     });
 
+    // Detached children are their own group leaders. Remember that id: after the
+    // leader exits, /proc is gone, but kill(-pgid) still reaches the group.
+    const pgid =
+        child.pid !== undefined && processGroup(child.pid) === child.pid ? child.pid : null;
+    let sawExit = false;
+
     const timer =
         options.timeoutMs === undefined
             ? null
             : setTimeout(
                   () => {
+                      if (sawExit) return;
                       timedOut = true;
-                      void kill();
+                      signalStoredGroup(pgid, 'SIGKILL');
+                      if (child.pid !== undefined) signalTree(child.pid, 'SIGKILL');
                   },
                   Math.min(Math.max(1, options.timeoutMs), MAX_TIMEOUT_MS),
               );
     timer?.unref();
 
+    const complete = (exitCode: number): void => {
+        if (finishing) return;
+        finishing = true;
+        if (timer !== null) clearTimeout(timer);
+        // Reap anything that stayed in the group and kept the pipes open.
+        signalStoredGroup(pgid, 'SIGKILL');
+        stopped = true;
+        try {
+            child.stdout.destroy();
+        } catch {
+            /* The pipe is already closed. */
+        }
+        try {
+            child.stderr.destroy();
+        } catch {
+            /* The pipe is already closed. */
+        }
+        const restOut = outDecoder.decode();
+        const restErr = errDecoder.decode();
+        if (restOut !== '') {
+            output.append(restOut);
+            stdout.append(restOut);
+        }
+        if (restErr !== '') output.append(restErr);
+        // Resolve before subscriber backpressure. A slow socket must not look like a live process.
+        finish(exitCode);
+        void chain.catch(() => undefined);
+    };
+
     child.on('error', (error) => {
         output.append(`${error.message}\n`);
-        if (timer !== null) clearTimeout(timer);
-        stopped = true;
-        finish(127);
+        sawExit = true;
+        complete(127);
     });
 
-    child.on('close', (code, signal) => {
-        if (timer !== null) clearTimeout(timer);
-        stopped = true;
-        void chain.then(async () => {
-            const restOut = outDecoder.decode();
-            const restErr = errDecoder.decode();
-            if (restOut !== '') {
-                output.append(restOut);
-                stdout.append(restOut);
-                if (options.onData !== undefined) await options.onData(restOut);
-            }
-            if (restErr !== '') {
-                output.append(restErr);
-                if (options.onData !== undefined) await options.onData(restErr);
-            }
-            if (timedOut) finish(124);
-            else if (code !== null) finish(code);
-            else finish(exitFromSignal(signal));
-        });
+    // 'close' waits until every inherited pipe closes. A background job or a
+    // setsid daemon can hold them forever, so the RPC finishes on 'exit'.
+    child.on('exit', (code, signal) => {
+        sawExit = true;
+        const exitCode = timedOut ? 124 : (code ?? exitFromSignal(signal));
+        const grace = setTimeout(() => {
+            complete(exitCode);
+        }, DRAIN_GRACE_MS);
+        grace.unref();
     });
 
     let killing: Promise<void> | null = null;
     const kill = (): Promise<void> => {
         if (killing !== null) return killing;
+        signalStoredGroup(pgid, 'SIGKILL');
         const pid = child.pid;
         if (pid === undefined) {
-            finish(127);
-            killing = Promise.resolve();
+            complete(timedOut ? 124 : 127);
+            killing = closed;
             return killing;
         }
         killing = killProcessTree(pid, closed);
@@ -185,6 +225,20 @@ export function spawnShell(options: ShellOptions): ShellHandle {
     };
 
     return { pid: child.pid, stdout, output, exited, kill };
+}
+
+function deadHandle(
+    stdout: OutputBuffer,
+    output: OutputBuffer,
+    exited: Promise<number>,
+): ShellHandle {
+    return {
+        pid: undefined,
+        stdout,
+        output,
+        exited,
+        kill: () => Promise.resolve(),
+    };
 }
 
 function listen(stream: Readable, onChunk: (chunk: Buffer) => void): void {
@@ -219,6 +273,16 @@ export async function killProcessTree(pid: number, exited: Promise<void>): Promi
                 console.error(`hive-sandbox-agent: process ${String(pid)} did not exit`);
             }),
         ]);
+    }
+}
+
+/** `pgid` was recorded while the leader was alive. The group can outlive it. */
+function signalStoredGroup(pgid: number | null, signal: NodeJS.Signals): void {
+    if (pgid === null || pgid <= 1) return;
+    try {
+        process.kill(-pgid, signal);
+    } catch {
+        /* No members left in the group. */
     }
 }
 
@@ -286,6 +350,61 @@ export function processGroup(pid: number): number | null {
         .split(/\s+/);
     const pgrp = Number(rest[2]);
     return Number.isInteger(pgrp) && pgrp > 0 ? pgrp : null;
+}
+
+/**
+ * True when `pid` or a descendant holds a listening TCP socket on `port`.
+ * An unrelated process on that port does not count.
+ */
+export function listensOnPort(pid: number, port: number): boolean {
+    const inodes = listeningInodes(port);
+    if (inodes.size === 0) return false;
+    const members = collectTree(pid);
+    for (const member of members) {
+        if (processHasInode(member, inodes)) return true;
+    }
+    return false;
+}
+
+function listeningInodes(port: number): Set<string> {
+    const inodes = new Set<string>();
+    for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
+        let text = '';
+        try {
+            text = readFileSync(file, 'utf8');
+        } catch {
+            continue;
+        }
+        for (const line of text.split('\n').slice(1)) {
+            const fields = line.trim().split(/\s+/);
+            const local = fields[1];
+            const state = fields[3];
+            const inode = fields[9];
+            if (local === undefined || state !== '0A' || inode === undefined) continue;
+            const hex = local.slice(local.lastIndexOf(':') + 1);
+            if (Number.parseInt(hex, 16) === port) inodes.add(inode);
+        }
+    }
+    return inodes;
+}
+
+function processHasInode(pid: number, inodes: Set<string>): boolean {
+    let names: string[] = [];
+    try {
+        names = readdirSync(`/proc/${String(pid)}/fd`);
+    } catch {
+        return false;
+    }
+    for (const name of names) {
+        try {
+            const link = readlinkSync(`/proc/${String(pid)}/fd/${name}`);
+            const match = /^socket:\[(\d+)\]$/.exec(link);
+            if (match?.[1] !== undefined && inodes.has(match[1])) return true;
+        } catch {
+            /* The fd closed while we were looking. */
+        }
+    }
+    return false;
 }
 
 export function probePort(port: number, host = '127.0.0.1'): Promise<boolean> {

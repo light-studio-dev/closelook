@@ -8,6 +8,9 @@ import { AgentError } from './errors';
 import { spawnShell } from './proc';
 import { scrubEnv } from './scrub';
 
+/** Far above the task-log tail. A truncated status must not look like a clean tree. */
+const GIT_STATUS_CAP = 8 * 1024 * 1024;
+
 /**
  * `git status --porcelain=v1 -z -uall`.
  * No `.git` is an empty list, not an error. Untracked directories are listed
@@ -15,8 +18,8 @@ import { scrubEnv } from './scrub';
  */
 export async function gitStatus(
     workspace: Workspace,
-    cap: number,
     timeoutMs: number,
+    cap = GIT_STATUS_CAP,
 ): Promise<GitStatusResult> {
     const gitPath = path.join(workspace.root, '.git');
     try {
@@ -26,7 +29,8 @@ export async function gitStatus(
         throw new AgentError('internal', 'Internal error');
     }
     const handle = spawnShell({
-        command: 'git status --porcelain=v1 -z -uall',
+        command: 'git status',
+        argv: ['git', '--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall'],
         cwd: workspace.root,
         env: scrubEnv(process.env),
         cap,
@@ -34,6 +38,12 @@ export async function gitStatus(
     });
     const exitCode = await handle.exited;
     const output = handle.stdout.toString();
+    if (handle.stdout.truncated) {
+        throw new AgentError('command_failed', 'git status output truncated', {
+            exitCode,
+            output: handle.output.toString(),
+        });
+    }
     if (exitCode !== 0) {
         throw new AgentError('command_failed', 'git status failed', {
             exitCode,

@@ -3,7 +3,9 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, test } from 'bun:test';
 
-import { parsePorcelainZ } from '../src/git-status';
+import { AgentError } from '../src/errors';
+import { gitStatus, parsePorcelainZ } from '../src/git-status';
+import { Workspace } from '../src/paths';
 import { AgentClient } from './client';
 import { withAgent, withWorkspace } from './helpers';
 
@@ -51,6 +53,23 @@ describe('git status', () => {
                 expect(changed).not.toContain('untracked/');
                 client.close();
             });
+        });
+    });
+
+    test('errors instead of returning an empty list when the status is truncated', async () => {
+        await withWorkspace(async (dir) => {
+            git(dir, ['init', '-b', 'main']);
+            for (let index = 0; index < 30; index += 1) {
+                await writeFile(path.join(dir, `file-${String(index)}.txt`), 'x\n');
+            }
+            const workspace = await Workspace.open(dir);
+            let failed = false;
+            try {
+                await gitStatus(workspace, 5000, 16);
+            } catch (error) {
+                failed = error instanceof AgentError && error.reason === 'command_failed';
+            }
+            expect(failed).toBe(true);
         });
     });
 });

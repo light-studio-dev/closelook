@@ -91,9 +91,10 @@ export class ExecHub {
 
     async restart(processId: string): Promise<{ ok: true }> {
         const proc = this.must(processId);
-        await proc.handle.kill();
-        proc.handle.output.clear();
+        const previous = proc.handle;
+        // Swap first so the old exit does not drop the table row.
         proc.handle = this.launch(proc.command, proc.cwd, proc.subs);
+        await previous.kill();
         return { ok: true };
     }
 
@@ -130,6 +131,10 @@ export class ExecHub {
         this.live.add(handle);
         void handle.exited.then(() => {
             this.live.delete(handle);
+            // Defer the table removal until after restart has swapped in the new handle.
+            for (const [id, proc] of this.background) {
+                if (proc.handle === handle) this.background.delete(id);
+            }
         });
         return handle;
     }

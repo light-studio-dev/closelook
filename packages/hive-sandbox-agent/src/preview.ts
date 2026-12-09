@@ -1,3 +1,5 @@
+import { gunzipSync } from 'node:zlib';
+
 import { probePort } from './proc';
 
 const SEND_HIGH_WATER = 1024 * 1024;
@@ -53,7 +55,7 @@ export async function proxyPreview(
         const data: PreviewSocketData = {
             role: 'preview',
             ok: true,
-            upstreamUrl: `ws://127.0.0.1:${String(devPort)}${url.pathname}${url.search}`,
+            upstreamUrl: devTarget('ws', devPort, url.pathname, url.search),
             headers: upstreamHeaders(req),
             protocols: protocols !== undefined && protocols.length > 0 ? protocols : undefined,
             bridge: null,
@@ -210,9 +212,16 @@ export class PreviewBridge {
 }
 
 async function proxyHttp(req: Request, url: URL, devPort: number): Promise<Response> {
-    const target = new URL(`${url.pathname}${url.search}`, `http://127.0.0.1:${String(devPort)}`);
+    // String concatenation keeps `//host` and `/\host` as a path. `new URL`
+    // would treat them as a protocol-relative target and leave this process.
+    const target = devTarget('http', devPort, url.pathname, url.search);
     const headers = new Headers(req.headers);
     for (const name of HOP_BY_HOP) headers.delete(name);
+    headers.delete('authorization');
+    headers.delete('x-forwarded-for');
+    // Ask for identity, and never forward a gzip header: Bun fetch inflates
+    // the body and would otherwise leave Content-Encoding: gzip for the browser.
+    headers.set('accept-encoding', 'identity');
     const host = req.headers.get('host');
     if (host !== null) {
         headers.set('host', host);
@@ -229,16 +238,47 @@ async function proxyHttp(req: Request, url: URL, devPort: number): Promise<Respo
             redirect: 'manual',
             duplex: 'half',
         };
-        return await fetch(target, init);
+        const upstream = await fetch(target, init);
+        return decodedResponse(upstream);
     } catch {
         return notReady();
     }
+}
+
+function devTarget(
+    protocol: 'http' | 'ws',
+    devPort: number,
+    pathname: string,
+    search: string,
+): string {
+    const path = pathname.startsWith('/') ? pathname : `/${pathname}`;
+    return `${protocol}://127.0.0.1:${String(devPort)}${path}${search}`;
+}
+
+async function decodedResponse(upstream: Response): Promise<Response> {
+    const raw = Buffer.from(await upstream.arrayBuffer());
+    const encoding = upstream.headers.get('content-encoding');
+    const gzipMagic = raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b;
+    let body: Buffer = raw;
+    if (encoding?.toLowerCase().includes('gzip') === true || gzipMagic) {
+        try {
+            body = Buffer.from(gunzipSync(raw));
+        } catch {
+            body = raw;
+        }
+    }
+    const headers = new Headers(upstream.headers);
+    headers.delete('content-encoding');
+    headers.delete('content-length');
+    headers.delete('transfer-encoding');
+    return new Response(Uint8Array.from(body), { status: upstream.status, headers });
 }
 
 function upstreamHeaders(req: Request): Record<string, string> {
     const headers: Record<string, string> = {};
     const host = req.headers.get('host');
     if (host !== null) headers.Host = host;
+    // The site's cookies stay. The editor's bearer token and client address do not.
     const origin = req.headers.get('origin');
     if (origin !== null) headers.Origin = origin;
     const cookie = req.headers.get('cookie');

@@ -54,6 +54,46 @@ describe('terminal', () => {
             else process.env.SANDBOX_SESSION_SECRET = previous;
         }
     }, 15_000);
+
+    test('notifies when the shell exits and frees the terminal slot', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const client = await connect(agent.port, token);
+                const created = await client.call('pty.create', {});
+                const id = asRecord(created.result).id;
+                await client.call('pty.open', { id });
+                await client.call('pty.write', { id, data: 'exit\n' });
+                const start = Date.now();
+                let exit = client.events.find(
+                    (event) => event.method === 'pty.exit' && event.params.id === id,
+                );
+                while (exit === undefined && Date.now() - start < 5000) {
+                    await new Promise((resolve) => {
+                        setTimeout(resolve, 30);
+                    });
+                    exit = client.events.find(
+                        (event) => event.method === 'pty.exit' && event.params.id === id,
+                    );
+                }
+                expect(exit).toBeDefined();
+                expect(typeof exit?.params.exitCode).toBe('number');
+                const ids: string[] = [];
+                for (let index = 0; index < 8; index += 1) {
+                    const next = await client.call('pty.create', {});
+                    expect(next.error).toBeUndefined();
+                    const nextId = asRecord(next.result).id;
+                    expect(typeof nextId).toBe('string');
+                    ids.push(String(nextId));
+                }
+                const overflow = await client.call('pty.create', {});
+                expectError(overflow, AGENT_ERROR_CODE.conflict, 'conflict');
+                for (const nextId of ids) {
+                    await client.call('pty.kill', { id: nextId });
+                }
+                client.close();
+            });
+        });
+    }, 15_000);
 });
 
 function connect(port: number, token: string): Promise<AgentClient> {

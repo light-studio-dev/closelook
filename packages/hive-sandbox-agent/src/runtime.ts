@@ -99,6 +99,7 @@ export class SandboxRuntime {
                 id,
                 ctx.socketId,
                 (data) => output(ctx, id, data),
+                (exitCode) => ctx.notify('pty.exit', { id, exitCode }),
                 size.cols,
                 size.rows,
             );
@@ -143,7 +144,7 @@ export class SandboxRuntime {
         });
         router.register('git.status', async (params) => {
             requireObject(params);
-            return gitStatus(this.workspace, this.config.taskLogBytes, this.config.execTimeoutMs);
+            return gitStatus(this.workspace, this.config.execTimeoutMs);
         });
     }
 

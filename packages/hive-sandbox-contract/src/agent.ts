@@ -253,6 +253,13 @@ export interface PtyOutputParams {
     data: string;
 }
 
+/** Sent when the shell exits, including after `pty.kill`. The slot is then free. */
+export interface PtyExitParams {
+    id: string;
+    /** Process status. A signal death is 128 plus the signal number. */
+    exitCode: number;
+}
+
 export interface GitStatusResult {
     /** Workspace-relative paths. Empty when the folder has no `.git`. */
     changedFiles: string[];
@@ -305,6 +312,7 @@ export interface AgentNotificationMap {
     'exec.output': ExecOutputParams;
     'task.output': { id: string; data: string };
     'pty.output': PtyOutputParams;
+    'pty.exit': PtyExitParams;
 }
 
 export type AgentNotificationMethod = keyof AgentNotificationMap;

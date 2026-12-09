@@ -1,13 +1,20 @@
 /** Keeps the tail of a stream, counted in UTF-8 bytes. */
 export class OutputBuffer {
     private text = '';
+    private dropped = false;
 
     constructor(private readonly maxBytes: number) {}
+
+    /** True once a byte was discarded to keep the tail inside `maxBytes`. */
+    get truncated(): boolean {
+        return this.dropped;
+    }
 
     append(chunk: string): void {
         if (chunk === '') return;
         this.text += chunk;
         if (Buffer.byteLength(this.text, 'utf8') <= this.maxBytes) return;
+        this.dropped = true;
         const bytes = Buffer.from(this.text, 'utf8');
         let start = bytes.length - this.maxBytes;
         while (start < bytes.length) {
@@ -21,6 +28,7 @@ export class OutputBuffer {
 
     clear(): void {
         this.text = '';
+        this.dropped = false;
     }
 
     toString(): string {

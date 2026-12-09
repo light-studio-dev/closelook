@@ -117,6 +117,7 @@ export type {
     PtyCreateResult,
     PtyOpenParams,
     PtyOpenResult,
+    PtyExitParams,
     PtyOutputParams,
     PtyResizeParams,
     PtyRunParams,

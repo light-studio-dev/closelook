@@ -161,6 +161,42 @@ describe('dev task', () => {
         });
     }, 15_000);
 
+    test('stays starting when another process already owns the dev port', async () => {
+        const devPort = await freePort();
+        const outsider = Bun.serve({
+            hostname: '127.0.0.1',
+            port: devPort,
+            fetch() {
+                return new Response('outsider');
+            },
+        });
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent, token) => {
+                        const client = await connect(agent.port, token);
+                        await pause(500);
+                        const state = asRecord(
+                            (await client.call('task.get', { id: 'dev' })).result,
+                        ).state;
+                        expect(state).toBe('starting');
+                        await client.call('task.stop', { id: 'dev' });
+                        client.close();
+                    },
+                    {
+                        startDevTask: true,
+                        devPort,
+                        devCommand: 'sleep 30',
+                        setupCommand: 'mkdir -p node_modules',
+                    },
+                );
+            });
+        } finally {
+            void outsider.stop(true);
+        }
+    });
+
     test('task.setup returns a non-zero exit in the result', async () => {
         await withWorkspace(async (dir) => {
             await withAgent(

@@ -99,8 +99,19 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
         port: config.port,
         hostname: config.listenHost,
         fetch: (req, bunServer) => {
-            const url = new URL(req.url);
-            if (!hostAllowed(req, config.previewHost)) {
+            let url: URL;
+            try {
+                url = new URL(req.url);
+            } catch {
+                return text('Bad Request', 400);
+            }
+            let allowed = false;
+            try {
+                allowed = hostAllowed(req, config.previewHost);
+            } catch {
+                return text('Bad Request', 400);
+            }
+            if (!allowed) {
                 return text('Misdirected Request', 421);
             }
             if (url.pathname === HIVE_SANDBOX_DEFAULTS.agentPath) {
@@ -389,8 +400,13 @@ function requestId(raw: string): string | null {
 }
 
 function hostAllowed(req: Request, previewHost: string | null): boolean {
-    if (previewHost === null || previewHost === '') return true;
-    return requestHostname(req).toLowerCase() === previewHost.toLowerCase();
+    // Null means the check is off (unit tests). An empty configured host matches
+    // nothing: failing open would publish the preview on every name.
+    if (previewHost === null) return true;
+    if (previewHost === '') return false;
+    const host = requestHostname(req);
+    if (host === '') return false;
+    return host.toLowerCase() === previewHost.toLowerCase();
 }
 
 function requestHostname(req: Request): string {

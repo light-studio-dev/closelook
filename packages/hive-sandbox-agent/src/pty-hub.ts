@@ -15,8 +15,20 @@ import { scrubEnv } from './scrub';
 import { publishChunks, Subscribers } from './subscribers';
 
 const MAX_TERMINALS = 8;
+
+function exitSignal(signal: NodeJS.Signals | null): number {
+    if (signal === 'SIGTERM') return 128 + 15;
+    if (signal === 'SIGKILL') return 128 + 9;
+    if (signal === 'SIGHUP') return 128 + 1;
+    return 1;
+}
 const DEFAULT_COLS = 80;
 const DEFAULT_ROWS = 24;
+
+interface ExitSub {
+    socketId: string;
+    notify: (exitCode: number) => Promise<void>;
+}
 
 interface Session {
     id: string;
@@ -25,11 +37,13 @@ interface Session {
     child: ChildProcess;
     buffer: OutputBuffer;
     subs: Subscribers;
+    exits: ExitSub[];
     timer: ReturnType<typeof setInterval>;
     decoder: TextDecoder;
     exited: Promise<void>;
     alive: boolean;
     busy: boolean;
+    released: boolean;
 }
 
 /**
@@ -86,6 +100,7 @@ export class PtyHub {
             child,
             buffer: new OutputBuffer(this.config.taskLogBytes),
             subs: new Subscribers(),
+            exits: [],
             timer: setInterval(() => {
                 this.tick(session);
             }, 10),
@@ -93,12 +108,15 @@ export class PtyHub {
             exited,
             alive: true,
             busy: false,
+            released: false,
         };
         session.timer.unref();
-        child.on('exit', () => {
+        child.on('exit', (code, signal) => {
             session.alive = false;
             resolveExited();
             this.tick(session);
+            const exitCode = code ?? exitSignal(signal);
+            this.release(session, exitCode);
         });
         this.sessions.set(id, session);
         return { id, name: 'terminal' };
@@ -108,12 +126,17 @@ export class PtyHub {
         id: string,
         socketId: string,
         send: (data: string) => Promise<void>,
+        notifyExit: (exitCode: number) => Promise<void>,
         cols: number | undefined,
         rows: number | undefined,
     ): { output: string } {
         const session = this.must(id);
         if (cols !== undefined && rows !== undefined) this.resize(id, cols, rows);
         session.subs.add({ socketId, send });
+        const existing = session.exits.findIndex((item) => item.socketId === socketId);
+        const exitSub = { socketId, notify: notifyExit };
+        if (existing >= 0) session.exits.splice(existing, 1, exitSub);
+        else session.exits.push(exitSub);
         return { output: session.buffer.toString() };
     }
 
@@ -154,7 +177,12 @@ export class PtyHub {
     }
 
     detach(socketId: string): void {
-        for (const session of this.sessions.values()) session.subs.removeSocket(socketId);
+        for (const session of this.sessions.values()) {
+            session.subs.removeSocket(socketId);
+            for (let index = session.exits.length - 1; index >= 0; index -= 1) {
+                if (session.exits[index]?.socketId === socketId) session.exits.splice(index, 1);
+            }
+        }
     }
 
     async stop(): Promise<void> {
@@ -181,12 +209,38 @@ export class PtyHub {
     }
 
     private async destroy(session: Session): Promise<void> {
-        clearInterval(session.timer);
         session.alive = false;
+        clearInterval(session.timer);
         session.master.close();
         const pid = session.child.pid;
-        if (pid !== undefined) await killProcessTree(pid, session.exited);
-        else session.child.kill('SIGKILL');
+        if (pid !== undefined) {
+            try {
+                process.kill(pid, 'SIGKILL');
+            } catch {
+                /* Already gone. */
+            }
+            await killProcessTree(pid, session.exited);
+        } else {
+            session.child.kill('SIGKILL');
+        }
+        this.release(session, null);
+    }
+
+    /** Drop the session so a dead shell does not hold a terminal slot. */
+    private release(session: Session, exitCode: number | null): void {
+        if (session.released) return;
+        session.released = true;
+        session.alive = false;
+        clearInterval(session.timer);
+        this.sessions.delete(session.id);
+        session.master.close();
+        if (exitCode === null) return;
+        const exits = [...session.exits];
+        for (const exit of exits) {
+            void exit.notify(exitCode).catch(() => {
+                /* The socket is already gone. */
+            });
+        }
     }
 
     private must(id: string): Session {

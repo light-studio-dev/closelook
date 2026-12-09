@@ -153,6 +153,70 @@ describe('commands', () => {
             });
         });
     }, 15_000);
+
+    test('returns when a background job holds the pipes, and a setsid daemon does not block', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const client = await connect(agent.port, token);
+                const background = await client.call(
+                    'exec.run',
+                    { command: 'sleep 7790 & echo $!; echo done', timeoutMs: 2000 },
+                    4000,
+                );
+                const output = String(asRecord(background.result).output);
+                expect(asRecord(background.result).exitCode).toBe(0);
+                expect(output).toContain('done');
+                const child = Number(output.trim().split('\n')[0]);
+                expect(child).toBeGreaterThan(1);
+                expect(inspectPid(child).alive).toBe(false);
+
+                const daemon = await client.call(
+                    'exec.run',
+                    {
+                        command:
+                            "setsid -f sh -c 'echo $$ > daemon.pid; exec sleep 7790'; echo done",
+                        timeoutMs: 2000,
+                    },
+                    4000,
+                );
+                expect(String(asRecord(daemon.result).output)).toContain('done');
+                await waitFor(async () => {
+                    try {
+                        const text = await readFile(path.join(dir, 'daemon.pid'), 'utf8');
+                        return Number(text.trim()) > 1;
+                    } catch {
+                        return false;
+                    }
+                }, 'daemon pid');
+                const daemonPid = Number(
+                    (await readFile(path.join(dir, 'daemon.pid'), 'utf8')).trim(),
+                );
+                expect(inspectPid(daemonPid).alive).toBe(true);
+                process.kill(daemonPid, 'SIGKILL');
+
+                const next = await client.call('exec.run', { command: 'echo after' });
+                expect(asRecord(next.result).output).toContain('after');
+                client.close();
+            });
+        });
+    }, 12_000);
+
+    test('drops finished background processes so the table does not fill', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const client = await connect(agent.port, token);
+                for (let index = 0; index < 32; index += 1) {
+                    const spawned = await client.call('exec.spawn', { command: 'true' });
+                    expect(spawned.error).toBeUndefined();
+                }
+                await waitFor(async () => {
+                    const extra = await client.call('exec.spawn', { command: 'true' });
+                    return extra.error === undefined;
+                }, 'a free process slot');
+                client.close();
+            });
+        });
+    });
 });
 
 function connect(port: number, token: string): Promise<AgentClient> {
