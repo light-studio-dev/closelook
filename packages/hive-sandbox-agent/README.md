@@ -1,12 +1,24 @@
-# Агент hive-sandbox: файлы и наблюдение
+# Агент hive-sandbox
 
-Программа внутри контейнера песочницы. Слушает WebSocket JSON-RPC на пути `/_agent` и выполняет файловые операции из контракта (`docs/hive-sandbox/spec.md`, пакет `@onlook/hive-sandbox-contract`).
+Программа внутри контейнера песочницы. Слушает один порт (`SANDBOX_GATEWAY_PORT`, по умолчанию 13500).
 
-Уже есть: проверка токена сессии, пути внутри корня проекта, `fs.read`, `fs.write`, `fs.stat`, `fs.list`, `fs.rename`, `fs.copy`, `fs.remove`, `fs.mkdir`, архив `fs.archive` кусками base64 и `fs.watch` с опросом. `ping` отвечает `{ "pong": true }`. Отчёт активности на manager подписывается и отправляется, если задан `SANDBOX_MANAGER_INTERNAL_URL`; ошибка связи только пишется в лог.
+- Путь `/_agent` — WebSocket JSON-RPC. Нужен токен сессии.
+- Любой другой путь — превью: HTTP и WebSocket (HMR) уходят на `127.0.0.1:3000`, где слушает `next dev`. Токен для превью не нужен.
+- Если имя хоста не равно `SANDBOX_PREVIEW_HOST`, ответ **421**. Пока порт dev не слушает, ответ **502** с текстом `dev server is not ready`. Промежуточной страницы нет.
 
-Команды, задача `dev`, терминал и git (`exec.*`, `task.*`, `pty.*`, `git.status`) отвечают `-32012` `not_implemented`. Их заменит следующая задача: `createDefaultRouter()` и затем `router.register('exec.run', handler)` перед `startAgent`. Прокси превью подключается аргументом `preview` у `startAgent`. Без него любой путь, кроме `/_agent`, отвечает 404.
+Файлы: `fs.read`, `fs.write`, `fs.stat`, `fs.list`, `fs.rename`, `fs.copy`, `fs.remove`, `fs.mkdir`, архив `fs.archive` и `fs.watch`. `ping` отвечает `{ "pong": true }`.
 
-Без `SANDBOX_ID` или `SANDBOX_SESSION_SECRET` процесс не слушает порт и не завершается. Так базовый образ остаётся пригодным для `docker exec`, пока manager не передаст секрет.
+Команды: `exec.run` (строка для `sh -lc`, ненулевой код — ошибка `-32010`, таймаут — код 124) и фоновые `exec.spawn`, `exec.open`, `exec.restart`, `exec.kill`. Вывод фонового процесса — уведомления `exec.output`.
+
+Задача `dev`: при старте контейнера, если нет `node_modules`, выполняется `SANDBOX_SETUP_COMMAND` (`bun install`), затем `SANDBOX_DEV_COMMAND` (`bun run dev`). Пока идёт установка или порт ещё не принял соединение, `task.get` возвращает `starting`. Дальше `running`, после `task.stop` — `stopped`, при ошибке установки — `error`. `task.open` отдаёт хвост лога (`SANDBOX_TASK_LOG_BYTES`), затем идут `task.output`. `task.setup` выполняет установку и возвращает `{ output, exitCode }` даже при ненулевом коде.
+
+Терминал: `pty.create`, `pty.open`, `pty.write`, `pty.resize`, `pty.run`, `pty.kill`. Оболочка — интерактивный `bash`, если он есть, иначе `sh`. Каталог — корень проекта, `TERM=xterm-256color`.
+
+`git.status` возвращает `{ changedFiles: string[] }`. Нет каталога `.git` — пустой массив. Иначе разбор `git status --porcelain=v1 -z -uall`: изменённые, добавленные, удалённые и неотслеживаемые пути, каталоги неотслеживаемого дерева перечислены файлами.
+
+Дочерние процессы не наследуют `SANDBOX_SESSION_SECRET`. Остановка и закрытие убивают дерево процессов. Хвост вывода ограничен `SANDBOX_TASK_LOG_BYTES`. Поток в сокет ждёт, пока буфер WebSocket не сдуется.
+
+Без `SANDBOX_ID` или `SANDBOX_SESSION_SECRET` процесс не слушает порт и не завершается. Так базовый образ остаётся пригодным для `docker exec`, пока manager не передаст секрет. Отчёт активности на manager подписывается и отправляется, если задан `SANDBOX_MANAGER_INTERNAL_URL`; ошибка связи только пишется в лог.
 
 ## Проверка
 
@@ -17,7 +29,7 @@ bun test packages/hive-sandbox-agent
 bun --filter @onlook/hive-sandbox-agent typecheck
 ```
 
-Тесты покрывают обход пути (`../` и симлинк наружу), отказ токена, чтение и запись, список, удаление, переименование, копирование, каталог, события watch (add, change, rename, remove и исключения) и архив.
+Тесты покрывают файлы и watch, код выхода команды, вырезание секрета из окружения, жизненный цикл задачи `dev` (включая `starting`), ввод и размер терминала, прокси превью вместе с websocket HMR и `git.status` как массив путей.
 
 Образ с демо-сайтом, если есть Docker:
 
@@ -25,4 +37,4 @@ bun --filter @onlook/hive-sandbox-agent typecheck
 bun packages/hive-sandbox-agent/scripts/docker-smoke.ts
 ```
 
-Скрипт собирает бандл, образ `hive-sandbox-base`, контейнер `hive-sandbox-agent-smoke` и проверяет сокет с хоста. Порт на хосте — `13511`, не 3100, 8083 и не 55320–55329. Контейнер в конце удаляется.
+Скрипт собирает бандл, образ `hive-sandbox-base`, контейнер `hive-sandbox-agent-smoke` и проверяет сокет, страницу превью и websocket HMR с хоста. Порт на хосте — `13511`, не 3100, 8083 и не 55320–55329. Контейнер в конце удаляется. Первый `bun install` и подъём `next dev` на 1 CPU занимают несколько минут.

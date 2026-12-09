@@ -10,7 +10,9 @@ if (!loaded.ok) {
     });
 } else {
     const running = await startAgent({ config: loaded.config });
-    console.log(`hive-sandbox-agent: listening on ${running.host}:${String(running.port)}/_agent`);
+    console.log(
+        `hive-sandbox-agent: listening on ${running.host}:${String(running.port)} (preview and /_agent)`,
+    );
 
     let stopping = false;
     const shutdown = (code: number): void => {

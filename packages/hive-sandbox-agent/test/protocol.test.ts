@@ -306,19 +306,21 @@ describe('agent protocol', () => {
         });
     });
 
-    test('rejects unknown methods, numeric ids, and leaves commands unimplemented', async () => {
+    test('rejects unknown methods and numeric ids', async () => {
         await withWorkspace(async (dir) => {
             await withAgent(dir, async (agent, token) => {
                 const client = await AgentClient.connect(agentUrl(agent.port, token));
                 const missing = await client.call('fs.nope', {});
                 expectError(missing, AGENT_ERROR_CODE.methodNotFound);
 
-                const later = await client.call('exec.run', { command: 'true' });
-                expectError(later, AGENT_ERROR_CODE.notImplemented, 'not_implemented');
+                const ran = await client.call('exec.run', { command: 'true' });
+                expect(asRecord(ran.result).exitCode).toBe(0);
                 const dev = await client.call('task.get', { id: 'dev' });
-                expectError(dev, AGENT_ERROR_CODE.notImplemented, 'not_implemented');
-                const pty = await client.call('pty.create', {});
-                expectError(pty, AGENT_ERROR_CODE.notImplemented, 'not_implemented');
+                expect(asRecord(dev.result).state).toBe('idle');
+                const created = await client.call('pty.create', {});
+                const ptyId = asRecord(created.result).id;
+                expect(typeof ptyId).toBe('string');
+                expect((await client.call('pty.kill', { id: ptyId })).result).toEqual({ ok: true });
 
                 const bad = await rawCall(agent.port, token, {
                     jsonrpc: '2.0',
@@ -377,9 +379,9 @@ describe('agent protocol', () => {
                     ).toBe(426);
                     expect(
                         await httpStatus(agent.port, `${SANDBOX_ID}.sbx.localhost`, '/index'),
-                    ).toBe(404);
+                    ).toBe(502);
                 },
-                { previewHost: `${SANDBOX_ID}.sbx.localhost` },
+                { previewHost: `${SANDBOX_ID}.sbx.localhost`, devPort: 13521 },
             );
         });
     });
@@ -423,21 +425,56 @@ function pathsOf(event: { params: Record<string, unknown> }): string[] {
 }
 
 function httpStatus(port: number, host: string, requestPath: string): Promise<number> {
+    return readHttp(port, host, requestPath).then((response) => response.status);
+}
+
+/**
+ * Bun 1.3.1 keeps the TCP connection open after an async preview response.
+ * A complete Content-Length body is the response; don't wait for FIN.
+ */
+function readHttp(
+    port: number,
+    host: string,
+    requestPath: string,
+): Promise<{ status: number; body: string }> {
     return new Promise((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let settled = false;
         const socket = connectTcp(port, '127.0.0.1', () => {
             socket.write(
                 `GET ${requestPath} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
             );
         });
-        const chunks: Buffer[] = [];
+        const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            socket.destroy();
+            const raw = Buffer.concat(chunks).toString('utf8');
+            const split = raw.split('\r\n\r\n');
+            const head = split[0] ?? '';
+            resolve({
+                status: Number(head.split(' ')[1]),
+                body: split.slice(1).join('\r\n\r\n'),
+            });
+        };
+        const timer = setTimeout(finish, 2000);
         socket.on('data', (chunk: Buffer) => {
             chunks.push(chunk);
+            const raw = Buffer.concat(chunks);
+            const marker = raw.indexOf('\r\n\r\n');
+            if (marker === -1) return;
+            const head = raw.subarray(0, marker).toString('utf8');
+            const match = /content-length:\s*(\d+)/i.exec(head);
+            if (match?.[1] !== undefined && raw.length >= marker + 4 + Number(match[1])) finish();
         });
-        socket.on('end', () => {
-            const status = Number(Buffer.concat(chunks).toString('utf8').split(' ')[1]);
-            resolve(status);
+        socket.on('end', finish);
+        socket.on('error', (error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(error);
         });
-        socket.on('error', reject);
     });
 }
 

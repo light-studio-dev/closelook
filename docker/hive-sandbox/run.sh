@@ -48,6 +48,22 @@ fi
 
 PROJECT_DIR=$(CDPATH= cd -- "$PROJECT_DIR" && pwd)
 
+GATEWAY_PORT="${SANDBOX_GATEWAY_PORT:-13500}"
+case "$GATEWAY_PORT" in
+  ''|*[!0-9]*)
+    echo "SANDBOX_GATEWAY_PORT must be a number: $GATEWAY_PORT" >&2
+    exit 1
+    ;;
+  3100|8083|55320|55321|55322|55323|55324|55325|55326|55327|55328|55329)
+    echo "Refusing to publish port $GATEWAY_PORT: Closelook already uses it." >&2
+    exit 1
+    ;;
+esac
+
+if [ -n "${SANDBOX_ID:-}" ] && [ -z "${SANDBOX_PREVIEW_HOST:-}" ]; then
+  SANDBOX_PREVIEW_HOST="${SANDBOX_ID}.sbx.localhost"
+fi
+
 # Docker parses --mount as CSV. Quote the whole src=... field so a comma or a
 # quote in the path stays inside that field.
 csv_field() {
@@ -90,6 +106,12 @@ run_container() {
       --init \
       --mount "$MOUNT_SPEC" \
       -w /workspace \
+      -p "127.0.0.1:${GATEWAY_PORT}:${GATEWAY_PORT}" \
+      -e "SANDBOX_GATEWAY_PORT=${GATEWAY_PORT}" \
+      -e "SANDBOX_ID=${SANDBOX_ID:-}" \
+      -e "SANDBOX_SESSION_SECRET=${SANDBOX_SESSION_SECRET:-}" \
+      -e "SANDBOX_PREVIEW_HOST=${SANDBOX_PREVIEW_HOST:-}" \
+      -e "SANDBOX_MANAGER_INTERNAL_URL=${SANDBOX_MANAGER_INTERNAL_URL-}" \
       --storage-opt size=3G \
       "$IMAGE"
   else
@@ -102,6 +124,12 @@ run_container() {
       --init \
       --mount "$MOUNT_SPEC" \
       -w /workspace \
+      -p "127.0.0.1:${GATEWAY_PORT}:${GATEWAY_PORT}" \
+      -e "SANDBOX_GATEWAY_PORT=${GATEWAY_PORT}" \
+      -e "SANDBOX_ID=${SANDBOX_ID:-}" \
+      -e "SANDBOX_SESSION_SECRET=${SANDBOX_SESSION_SECRET:-}" \
+      -e "SANDBOX_PREVIEW_HOST=${SANDBOX_PREVIEW_HOST:-}" \
+      -e "SANDBOX_MANAGER_INTERNAL_URL=${SANDBOX_MANAGER_INTERNAL_URL-}" \
       "$IMAGE"
   fi
 }
@@ -172,4 +200,10 @@ report_disk "$disk_state"
 report_workspace
 
 echo "Started $NAME from $IMAGE. $PROJECT_DIR -> /workspace"
-echo "No host ports are published. next dev stays on 127.0.0.1:3000 inside the container."
+echo "Gateway 127.0.0.1:${GATEWAY_PORT} -> container ${GATEWAY_PORT}. next dev stays on 127.0.0.1:3000 inside the container."
+if [ -n "${SANDBOX_ID:-}" ] && [ -n "${SANDBOX_SESSION_SECRET:-}" ]; then
+  echo "Preview: http://${SANDBOX_PREVIEW_HOST}:${GATEWAY_PORT}"
+  echo "Agent: ws://${SANDBOX_PREVIEW_HOST}:${GATEWAY_PORT}/_agent"
+else
+  echo "SANDBOX_ID or SANDBOX_SESSION_SECRET is unset. The agent stays idle and does not start next dev."
+fi

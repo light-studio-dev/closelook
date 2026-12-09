@@ -1,0 +1,185 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { describe, expect, test } from 'bun:test';
+
+import { AGENT_ERROR_CODE } from '@onlook/hive-sandbox-contract';
+
+import { inspectPid } from '../src/proc';
+import { AgentClient, expectError } from './client';
+import { withAgent, withWorkspace } from './helpers';
+
+const SECRET = 'super-secret-value';
+
+describe('commands', () => {
+    test('returns output for exit 0 and command_failed for a non-zero exit', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const client = await connect(agent.port, token);
+                const ok = await client.call('exec.run', {
+                    command: 'printf out; printf err >&2',
+                });
+                const result = asRecord(ok.result);
+                expect(result.exitCode).toBe(0);
+                expect(result.output).toContain('out');
+                expect(result.output).toContain('err');
+
+                const failed = await client.call('exec.run', {
+                    command: 'printf nope; exit 9',
+                });
+                const error = expectError(failed, AGENT_ERROR_CODE.commandFailed, 'command_failed');
+                expect(error.data?.exitCode).toBe(9);
+                expect(error.data?.output).toContain('nope');
+                client.close();
+            });
+        });
+    });
+
+    test('strips SANDBOX_SESSION_SECRET and times out with exit 124', async () => {
+        const previous = process.env.SANDBOX_SESSION_SECRET;
+        process.env.SANDBOX_SESSION_SECRET = SECRET;
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(dir, async (agent, token) => {
+                    const client = await connect(agent.port, token);
+                    const clean = await client.call('exec.run', {
+                        command:
+                            'if [ -n "$SANDBOX_SESSION_SECRET" ]; then printf LEAKED; else printf CLEAN; fi',
+                    });
+                    expect(asRecord(clean.result).output).toBe('CLEAN');
+
+                    const timed = await client.call(
+                        'exec.run',
+                        { command: 'sleep 30', timeoutMs: 300 },
+                        5000,
+                    );
+                    const error = expectError(
+                        timed,
+                        AGENT_ERROR_CODE.commandFailed,
+                        'command_failed',
+                    );
+                    expect(error.data?.exitCode).toBe(124);
+                    client.close();
+                });
+            });
+        } finally {
+            restoreSecret(previous);
+        }
+    });
+
+    test('uses cwd, rejects a path outside the workspace, and caps output', async () => {
+        await withWorkspace(async (dir) => {
+            await mkdir(path.join(dir, 'sub'));
+            await writeFile(path.join(dir, 'sub', 'note.txt'), 'inside\n');
+            await withAgent(
+                dir,
+                async (agent, token) => {
+                    const client = await connect(agent.port, token);
+                    const nested = await client.call('exec.run', {
+                        command: 'cat note.txt',
+                        cwd: 'sub',
+                    });
+                    expect(asRecord(nested.result).output).toContain('inside');
+
+                    const escaped = await client.call('exec.run', { command: 'true', cwd: '..' });
+                    expectError(escaped, AGENT_ERROR_CODE.forbiddenPath, 'forbidden_path');
+
+                    const huge = await client.call('exec.run', {
+                        command: "printf '%2000s' '' | tr ' ' x",
+                    });
+                    const output = String(asRecord(huge.result).output);
+                    expect(Buffer.byteLength(output)).toBeLessThanOrEqual(128);
+                    expect(output).toMatch(/^x+$/);
+                    client.close();
+                },
+                { taskLogBytes: 128 },
+            );
+        });
+    });
+
+    test('kills the process tree on exec.kill and can restart', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const client = await connect(agent.port, token);
+                const spawned = await client.call('exec.spawn', {
+                    command: "sleep 60 & echo $! > tree.pid; printf 'A\\n'; wait",
+                });
+                const processId = asRecord(spawned.result).processId;
+                expect(typeof processId).toBe('string');
+                await waitFor(async () => {
+                    try {
+                        const text = await readFile(path.join(dir, 'tree.pid'), 'utf8');
+                        return Number(text.trim()) > 1;
+                    } catch {
+                        return false;
+                    }
+                }, 'child pid');
+                const child = Number((await readFile(path.join(dir, 'tree.pid'), 'utf8')).trim());
+                expect(inspectPid(child).alive).toBe(true);
+
+                await waitFor(
+                    () =>
+                        client.events.some(
+                            (event) =>
+                                event.method === 'exec.output' &&
+                                event.params.processId === processId &&
+                                String(event.params.data).includes('A'),
+                        ),
+                    'first output',
+                );
+                const mark = client.events.length;
+                const restarted = await client.call('exec.restart', { processId });
+                expect(restarted.result).toEqual({ ok: true });
+                await waitFor(() => {
+                    const state = inspectPid(child);
+                    return !state.alive && !state.zombie;
+                }, 'child to exit after restart');
+                await waitFor(
+                    () =>
+                        client.events
+                            .slice(mark)
+                            .some((event) => String(event.params.data).includes('A')),
+                    'restarted output',
+                );
+
+                const killed = await client.call('exec.kill', { processId });
+                expect(killed.result).toEqual({ ok: true });
+                await waitFor(() => {
+                    const state = inspectPid(child);
+                    return !state.alive && !state.zombie;
+                }, 'child to exit');
+                const again = await client.call('exec.kill', { processId });
+                expectError(again, AGENT_ERROR_CODE.notFound, 'not_found');
+                client.close();
+            });
+        });
+    }, 15_000);
+});
+
+function connect(port: number, token: string): Promise<AgentClient> {
+    return AgentClient.connect(
+        `ws://127.0.0.1:${String(port)}/_agent?token=${encodeURIComponent(token)}`,
+    );
+}
+
+function restoreSecret(previous: string | undefined): void {
+    if (previous === undefined) delete process.env.SANDBOX_SESSION_SECRET;
+    else process.env.SANDBOX_SESSION_SECRET = previous;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+    if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+        return value as Record<string, unknown>;
+    }
+    return {};
+}
+
+async function waitFor(check: () => boolean | Promise<boolean>, label: string): Promise<void> {
+    const start = Date.now();
+    for (;;) {
+        if (await check()) return;
+        if (Date.now() - start > 4000) throw new Error(`timed out waiting for ${label}`);
+        await new Promise((resolve) => {
+            setTimeout(resolve, 30);
+        });
+    }
+}

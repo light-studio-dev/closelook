@@ -63,6 +63,8 @@ try {
         '-e',
         'SANDBOX_WATCH_POLL_MS=200',
         '-e',
+        'SANDBOX_PREVIEW_HOST=sbx01234567.sbx.localhost',
+        '-e',
         'SANDBOX_MANAGER_INTERNAL_URL=',
         '--mount',
         `type=bind,src=${demoCopy},dst=/workspace`,
@@ -126,6 +128,8 @@ try {
     if (createHash('sha256').update(gzip).digest('hex') !== result.sha256) {
         throw new Error('archive sha256 did not match');
     }
+    await waitForPreview();
+    await checkHmr(ws, String(page.content));
     ws.close();
     console.log(`hive-sandbox agent smoke passed (${NAME}, port ${String(HOST_PORT)})`);
 } finally {
@@ -232,6 +236,94 @@ function closeCode(url: string): Promise<number> {
             resolve(event.code);
         });
     });
+}
+
+const PREVIEW_HOST = `${SANDBOX_ID}.sbx.localhost`;
+
+async function waitForPreview(): Promise<void> {
+    const start = Date.now();
+    let last = '';
+    for (;;) {
+        try {
+            const response = await fetch(`http://127.0.0.1:${String(HOST_PORT)}/`, {
+                headers: { host: PREVIEW_HOST },
+            });
+            const text = await response.text();
+            last = `${String(response.status)} ${text.slice(0, 120)}`;
+            if (response.ok && text.includes('Предметы для тихих комнат')) return;
+        } catch (error) {
+            last = error instanceof Error ? error.message : 'fetch failed';
+        }
+        if (Date.now() - start > 8 * 60 * 1000) {
+            const logs = await run('docker', ['logs', NAME], { capture: true, allowFailure: true });
+            throw new Error(`preview was not ready (${last})\n${logs}`);
+        }
+        await new Promise((resolve) => {
+            setTimeout(resolve, 2000);
+        });
+    }
+}
+
+async function checkHmr(agent: WebSocket, pageSource: string): Promise<void> {
+    const Socket = WebSocket as unknown as new (
+        target: string,
+        socketOptions?: Bun.WebSocketOptions,
+    ) => WebSocket;
+    const socket = new Socket(`ws://127.0.0.1:${String(HOST_PORT)}/_next/webpack-hmr`, {
+        headers: { Host: PREVIEW_HOST },
+    });
+    const opened = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+            reject(new Error('HMR websocket did not open'));
+        }, 10000);
+        socket.addEventListener('open', () => {
+            clearTimeout(timer);
+            resolve();
+        });
+        socket.addEventListener('error', () => {
+            clearTimeout(timer);
+            reject(new Error('HMR websocket failed'));
+        });
+    });
+    await opened;
+    let frames = 0;
+    socket.addEventListener('message', () => {
+        frames += 1;
+    });
+    await new Promise((resolve) => {
+        setTimeout(resolve, 500);
+    });
+    const baseline = frames;
+    const message = new Promise<void>((resolve, reject) => {
+        const handles: {
+            poll?: ReturnType<typeof setInterval>;
+            timer?: ReturnType<typeof setTimeout>;
+        } = {};
+        handles.poll = setInterval(() => {
+            if (frames <= baseline) return;
+            if (handles.poll !== undefined) clearInterval(handles.poll);
+            if (handles.timer !== undefined) clearTimeout(handles.timer);
+            resolve();
+        }, 50);
+        handles.timer = setTimeout(() => {
+            if (handles.poll !== undefined) clearInterval(handles.poll);
+            reject(new Error('HMR websocket stayed silent after a file edit'));
+        }, 20000);
+    });
+    agent.send(
+        JSON.stringify({
+            jsonrpc: '2.0',
+            id: 'hmr-write',
+            method: 'fs.write',
+            params: {
+                path: 'app/page.tsx',
+                type: 'text',
+                content: `${pageSource}\n// hmr smoke ${String(Date.now())}\n`,
+            },
+        }),
+    );
+    await message;
+    socket.close();
 }
 
 async function waitForPort(): Promise<void> {

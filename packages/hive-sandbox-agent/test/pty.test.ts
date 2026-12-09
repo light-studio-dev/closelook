@@ -1,0 +1,92 @@
+import { describe, expect, test } from 'bun:test';
+
+import { AGENT_ERROR_CODE } from '@onlook/hive-sandbox-contract';
+
+import { AgentClient, expectError } from './client';
+import { withAgent, withWorkspace } from './helpers';
+
+const SECRET = 'super-secret-value';
+
+describe('terminal', () => {
+    test('reads a command, resizes, and hides the session secret', async () => {
+        const previous = process.env.SANDBOX_SESSION_SECRET;
+        process.env.SANDBOX_SESSION_SECRET = SECRET;
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(dir, async (agent, token) => {
+                    const client = await connect(agent.port, token);
+                    const created = await client.call('pty.create', { cols: 80, rows: 24 });
+                    const id = asRecord(created.result).id;
+                    const name = asRecord(created.result).name;
+                    expect(typeof id).toBe('string');
+                    expect(name).toBe('terminal');
+
+                    await client.call('pty.open', { id });
+                    await client.call('pty.write', { id, data: 'echo HELLO_PTY\n' });
+                    await waitFor(client, id, 'HELLO_PTY');
+
+                    expect(
+                        (await client.call('pty.resize', { id, cols: 40, rows: 12 })).result,
+                    ).toEqual({
+                        ok: true,
+                    });
+                    await client.call('pty.write', { id, data: 'stty size\n' });
+                    await waitFor(client, id, '12 40');
+
+                    await client.call('pty.run', { id, data: 'echo RUN_OK' });
+                    await waitFor(client, id, 'RUN_OK');
+
+                    await client.call('pty.write', {
+                        id,
+                        data: 'printf "SECRET:%s" "$SANDBOX_SESSION_SECRET"\n',
+                    });
+                    await waitFor(client, id, 'SECRET:');
+                    expect(textOf(client, id)).not.toContain(SECRET);
+
+                    expect((await client.call('pty.kill', { id })).result).toEqual({ ok: true });
+                    const missing = await client.call('pty.write', { id, data: 'echo no\n' });
+                    expectError(missing, AGENT_ERROR_CODE.notFound, 'not_found');
+                    client.close();
+                });
+            });
+        } finally {
+            if (previous === undefined) delete process.env.SANDBOX_SESSION_SECRET;
+            else process.env.SANDBOX_SESSION_SECRET = previous;
+        }
+    }, 15_000);
+});
+
+function connect(port: number, token: string): Promise<AgentClient> {
+    return AgentClient.connect(
+        `ws://127.0.0.1:${String(port)}/_agent?token=${encodeURIComponent(token)}`,
+    );
+}
+
+function textOf(client: AgentClient, id: unknown): string {
+    return client.events
+        .filter((event) => event.method === 'pty.output' && event.params.id === id)
+        .map((event) => String(event.params.data))
+        .join('');
+}
+
+async function waitFor(client: AgentClient, id: unknown, needle: string): Promise<void> {
+    const start = Date.now();
+    for (;;) {
+        if (textOf(client, id).includes(needle)) return;
+        if (Date.now() - start > 5000) {
+            throw new Error(
+                `timed out waiting for ${needle}: ${JSON.stringify(textOf(client, id))}`,
+            );
+        }
+        await new Promise((resolve) => {
+            setTimeout(resolve, 30);
+        });
+    }
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+    if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+        return value as Record<string, unknown>;
+    }
+    return {};
+}

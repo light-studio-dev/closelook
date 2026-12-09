@@ -33,33 +33,6 @@ export interface OutboundMessage {
     error?: AgentErrorObject;
 }
 
-/**
- * Methods the file agent answers with `not_implemented`.
- * T5 (commands, the dev task, the terminal) replaces these handlers.
- */
-export const LATER_METHODS = [
-    'exec.run',
-    'exec.spawn',
-    'exec.open',
-    'exec.restart',
-    'exec.kill',
-    'task.get',
-    'task.open',
-    'task.run',
-    'task.restart',
-    'task.stop',
-    'task.setup',
-    'pty.create',
-    'pty.open',
-    'pty.write',
-    'pty.resize',
-    'pty.run',
-    'pty.kill',
-    'git.status',
-] as const;
-
-export type LaterMethod = (typeof LATER_METHODS)[number];
-
 type ParsedFrame =
     | { ok: true; id: string; method: string; params: unknown }
     | { ok: false; id: string | null; error: AgentErrorObject };
@@ -100,11 +73,6 @@ export function createRouter(registerFiles: (router: RpcRouter) => void): RpcRou
         requireObject(params);
         return Promise.resolve({ pong: true as const });
     });
-    for (const method of LATER_METHODS) {
-        router.register(method, () => {
-            throw new AgentError('not_implemented', 'Not implemented');
-        });
-    }
     return router;
 }
 
@@ -174,6 +142,28 @@ export function requiredString(record: Record<string, unknown>, key: string): st
     const value = record[key];
     if (typeof value !== 'string') {
         throw new AgentError('invalid_params', `Expected string ${key}`);
+    }
+    return value;
+}
+
+export function optionalString(record: Record<string, unknown>, key: string): string | undefined {
+    if (!Object.prototype.hasOwnProperty.call(record, key) || record[key] === undefined) {
+        return undefined;
+    }
+    const value = record[key];
+    if (typeof value !== 'string') {
+        throw new AgentError('invalid_params', `Expected string ${key}`);
+    }
+    return value;
+}
+
+export function optionalInteger(record: Record<string, unknown>, key: string): number | undefined {
+    if (!Object.prototype.hasOwnProperty.call(record, key) || record[key] === undefined) {
+        return undefined;
+    }
+    const value = record[key];
+    if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+        throw new AgentError('invalid_params', `Expected integer ${key}`);
     }
     return value;
 }

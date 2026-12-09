@@ -2,14 +2,15 @@ import type { WsCloseCode } from '@onlook/hive-sandbox-contract';
 import { HIVE_SANDBOX_DEFAULTS, JSONRPC_VERSION } from '@onlook/hive-sandbox-contract';
 
 import type { AgentConfig, AgentConfigInput } from './config';
+import type { PreviewSocketData } from './preview';
 import type { OutboundMessage, RpcRouter } from './rpc';
 import { ActivityReporter, disabledActivity } from './activity';
 import { FORBIDDEN_LISTEN_PORTS, resolveConfig } from './config';
 import { AgentError } from './errors';
 import { removeStaleHiveTemps } from './files';
-import { registerFileMethods } from './methods';
 import { Workspace } from './paths';
-import { createRouter } from './rpc';
+import { PreviewBridge, proxyPreview } from './preview';
+import { createAgentRouter, SandboxRuntime } from './runtime';
 import { readPresentedCredentials, verifySessionToken } from './session';
 import { WatchHub } from './watch';
 
@@ -17,9 +18,9 @@ export type PreviewHandler = (req: Request) => Response | Promise<Response>;
 
 export interface StartAgentOptions {
     config: AgentConfigInput;
-    /** T5 installs the preview reverse proxy. Without it, other paths are 404. */
+    /** Replaces the preview gateway. Tests use this; the container does not. */
     preview?: PreviewHandler;
-    /** Pass a router to replace the command, dev, and terminal stubs. */
+    /** Replaces the default router. The dev task still starts when configured. */
     router?: RpcRouter;
 }
 
@@ -31,12 +32,14 @@ export interface RunningAgent {
 }
 
 interface RejectedSocket {
+    role: 'rejected';
     ok: false;
     closeCode: WsCloseCode;
     message: string;
 }
 
 interface AcceptedSocket {
+    role: 'agent';
     ok: true;
     id: string;
     queue: Promise<void>;
@@ -51,11 +54,12 @@ interface AcceptedSocket {
 const SEND_HIGH_WATER = 1024 * 1024;
 const MAX_QUEUED_REQUESTS = 16;
 
-type SocketData = RejectedSocket | AcceptedSocket;
+type SocketData = RejectedSocket | AcceptedSocket | PreviewSocketData;
 
 /**
- * WebSocket JSON-RPC on `/_agent`. The preview gateway (host routing to
- * `next dev`) is a T5 hook: `preview` handles every path except `/_agent`.
+ * WebSocket JSON-RPC on `/_agent`, and the preview gateway on every other path.
+ * The gateway proxies HTTP and the HMR WebSocket to `next dev`. `/_agent` is
+ * the agent socket. A request whose host is not `SANDBOX_PREVIEW_HOST` is 421.
  */
 export async function startAgent(options: StartAgentOptions): Promise<RunningAgent> {
     const config = resolveConfig(options.config);
@@ -67,7 +71,8 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
         pollMs: config.watchPollMs,
         native: config.watchNative,
     });
-    const router = options.router ?? createRouter(registerFileMethods);
+    const runtime = new SandboxRuntime(workspace, config);
+    const router = options.router ?? createAgentRouter(runtime);
     const activity =
         config.managerInternalUrl === null
             ? disabledActivity
@@ -108,23 +113,38 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                 return text('Upgrade Required', 426);
             }
             if (options.preview) return options.preview(req);
-            return text('Not Found', 404);
+            return proxyPreview(req, url, config.devPort, (data) => {
+                const upgraded = bunServer.upgrade(req, { data });
+                return upgraded;
+            });
         },
         websocket: {
             maxPayloadLength: config.maxMessageBytes,
             open(ws) {
-                if (!ws.data.ok) {
+                if (ws.data.role === 'rejected') {
                     const rejected = ws.data;
                     queueMicrotask(() => {
                         ws.close(rejected.closeCode, rejected.message);
                     });
                     return;
                 }
+                if (ws.data.role === 'preview') {
+                    const bridge = new PreviewBridge(ws, ws.data);
+                    ws.data.bridge = bridge;
+                    bridge.start();
+                    return;
+                }
                 ws.data.counted = true;
                 bump(1);
             },
             async message(ws, message) {
-                if (!ws.data.ok) return;
+                if (ws.data.role === 'rejected') return;
+                if (ws.data.role === 'preview') {
+                    if (typeof message === 'string' || Buffer.isBuffer(message)) {
+                        ws.data.bridge?.fromClient(message);
+                    }
+                    return;
+                }
                 const state = ws.data;
                 if (typeof message !== 'string') {
                     await sendFrame(ws, state, {
@@ -191,19 +211,29 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                 }
             },
             drain(ws) {
-                if (!ws.data.ok) return;
+                if (ws.data.role === 'preview') {
+                    ws.data.bridge?.onDrain();
+                    return;
+                }
+                if (ws.data.role !== 'agent') return;
                 const resume = ws.data.drain;
                 ws.data.drain = null;
                 resume?.();
             },
             close(ws) {
-                if (!ws.data.ok) return;
+                if (ws.data.role === 'preview') {
+                    ws.data.closed = true;
+                    ws.data.bridge?.stop();
+                    return;
+                }
+                if (ws.data.role !== 'agent') return;
                 ws.data.closed = true;
                 const resume = ws.data.drain;
                 ws.data.drain = null;
                 resume?.();
                 if (!ws.data.counted) return;
                 watches.closeSocket(ws.data.id);
+                runtime.detach(ws.data.id);
                 bump(-1);
             },
         },
@@ -215,17 +245,23 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
         throw new Error(`Refusing to listen on port ${String(port)}`);
     }
 
+    if (port === config.devPort) {
+        releaseServer(server);
+        throw new Error('Gateway port collided with the dev port');
+    }
+
+    runtime.boot();
     activity.note(sockets);
 
     return {
         port,
         host: config.listenHost,
         config,
-        stop: () => {
+        stop: async () => {
+            await runtime.shutdown();
             watches.closeAll();
             activity.stop();
             releaseServer(server);
-            return Promise.resolve();
         },
     };
 }
@@ -237,15 +273,16 @@ function authenticate(
     nextSocketId: () => string,
 ): SocketData {
     const presented = readPresentedCredentials(url, authorization);
-    if (!presented.ok) return presented;
+    if (!presented.ok) return { role: 'rejected', ...presented };
     const checked = verifySessionToken(presented.token, {
         secret: current.sessionSecret,
         sandboxId: current.sandboxId,
         nowSeconds: Math.floor(current.now().getTime() / 1000),
         skewSeconds: current.sessionClockSkewSeconds,
     });
-    if (!checked.ok) return checked;
+    if (!checked.ok) return { role: 'rejected', ...checked };
     return {
+        role: 'agent',
         ok: true,
         id: nextSocketId(),
         queue: Promise.resolve(),

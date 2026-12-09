@@ -1,4 +1,4 @@
-# Base image for a hive-sandbox container (CLOS-7, agent from CLOS-8).
+# Base image for a hive-sandbox container (CLOS-7, agent from CLOS-8 and CLOS-9).
 # Node.js, Bun 1.3.1, git, and the file agent at /opt/hive-sandbox/agent/agent.js.
 # agent.js is produced by packages/hive-sandbox-agent `bun run bundle` before
 # this build (run.sh and run.ps1 do that). It is not committed.
