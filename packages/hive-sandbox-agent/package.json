@@ -1,6 +1,6 @@
 {
     "name": "@onlook/hive-sandbox-agent",
-    "description": "In-container hive-sandbox agent: files, archive, and watch over WebSocket JSON-RPC",
+    "description": "In-container hive-sandbox agent: files, commands, dev task, terminal, and preview gateway",
     "version": "0.0.0",
     "private": true,
     "type": "module",

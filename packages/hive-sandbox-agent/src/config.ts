@@ -25,6 +25,14 @@ export interface AgentConfig {
     binarySniffBytes: number;
     activityIntervalSeconds: number;
     sessionClockSkewSeconds: number;
+    devCommand: string;
+    devPort: number;
+    setupCommand: string;
+    setupTimeoutSeconds: number;
+    taskLogBytes: number;
+    execTimeoutMs: number;
+    /** Tests turn this off. The container always starts the dev task. */
+    startDevTask: boolean;
     /** Null skips activity reports. The env default points at the manager. */
     managerInternalUrl: string | null;
     now: () => Date;
@@ -42,6 +50,31 @@ export function resolveConfig(input: AgentConfigInput): AgentConfig {
     if (watchPollMs < 1) throw new Error('SANDBOX_WATCH_POLL_MS must be at least 1');
     const archiveChunkBytes = input.archiveChunkBytes ?? HIVE_SANDBOX_DEFAULTS.archiveChunkBytes;
     if (archiveChunkBytes < 1) throw new Error('SANDBOX_ARCHIVE_CHUNK_BYTES must be at least 1');
+    const devPort = input.devPort ?? HIVE_SANDBOX_DEFAULTS.devPort;
+    if (!Number.isInteger(devPort) || devPort < 1 || devPort > 65535) {
+        throw new Error(`Invalid SANDBOX_DEV_PORT: ${String(devPort)}`);
+    }
+    if (port !== 0 && port === devPort) {
+        throw new Error('SANDBOX_DEV_PORT must not equal SANDBOX_GATEWAY_PORT');
+    }
+    const setupTimeoutSeconds =
+        input.setupTimeoutSeconds ?? HIVE_SANDBOX_DEFAULTS.setupTimeoutSeconds;
+    if (!Number.isInteger(setupTimeoutSeconds) || setupTimeoutSeconds < 1) {
+        throw new Error('SANDBOX_SETUP_TIMEOUT_SECONDS must be at least 1');
+    }
+    const taskLogBytes = input.taskLogBytes ?? HIVE_SANDBOX_DEFAULTS.taskLogBytes;
+    if (!Number.isInteger(taskLogBytes) || taskLogBytes < 1) {
+        throw new Error('SANDBOX_TASK_LOG_BYTES must be at least 1');
+    }
+    const execTimeoutMs = input.execTimeoutMs ?? HIVE_SANDBOX_DEFAULTS.execTimeoutMs;
+    if (!Number.isInteger(execTimeoutMs) || execTimeoutMs < 1) {
+        throw new Error('SANDBOX_EXEC_TIMEOUT_MS must be at least 1');
+    }
+    const devCommand = input.devCommand ?? HIVE_SANDBOX_DEFAULTS.devCommand;
+    const setupCommand = input.setupCommand ?? HIVE_SANDBOX_DEFAULTS.setupCommand;
+    if (devCommand === '' || setupCommand === '') {
+        throw new Error('SANDBOX_DEV_COMMAND and SANDBOX_SETUP_COMMAND must not be empty');
+    }
     const managerInternalUrl = input.managerInternalUrl ?? null;
     return {
         sandboxId: input.sandboxId,
@@ -60,6 +93,13 @@ export function resolveConfig(input: AgentConfigInput): AgentConfig {
             input.activityIntervalSeconds ?? HIVE_SANDBOX_DEFAULTS.activityIntervalSeconds,
         sessionClockSkewSeconds:
             input.sessionClockSkewSeconds ?? HIVE_SANDBOX_DEFAULTS.sessionClockSkewSeconds,
+        devCommand,
+        devPort,
+        setupCommand,
+        setupTimeoutSeconds,
+        taskLogBytes,
+        execTimeoutMs,
+        startDevTask: input.startDevTask ?? true,
         managerInternalUrl:
             managerInternalUrl === undefined || managerInternalUrl === ''
                 ? null
@@ -126,6 +166,32 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): EnvConf
                 HIVE_SANDBOX_ENV.sessionClockSkewSeconds,
                 HIVE_SANDBOX_DEFAULTS.sessionClockSkewSeconds,
             ),
+            devCommand: readString(
+                env,
+                HIVE_SANDBOX_ENV.devCommand,
+                HIVE_SANDBOX_DEFAULTS.devCommand,
+            ),
+            devPort: readInt(env, HIVE_SANDBOX_ENV.devPort, HIVE_SANDBOX_DEFAULTS.devPort),
+            setupCommand: readString(
+                env,
+                HIVE_SANDBOX_ENV.setupCommand,
+                HIVE_SANDBOX_DEFAULTS.setupCommand,
+            ),
+            setupTimeoutSeconds: readInt(
+                env,
+                HIVE_SANDBOX_ENV.setupTimeoutSeconds,
+                HIVE_SANDBOX_DEFAULTS.setupTimeoutSeconds,
+            ),
+            taskLogBytes: readInt(
+                env,
+                HIVE_SANDBOX_ENV.taskLogBytes,
+                HIVE_SANDBOX_DEFAULTS.taskLogBytes,
+            ),
+            execTimeoutMs: readInt(
+                env,
+                HIVE_SANDBOX_ENV.execTimeoutMs,
+                HIVE_SANDBOX_DEFAULTS.execTimeoutMs,
+            ),
             managerInternalUrl:
                 managerRaw === undefined
                     ? HIVE_SANDBOX_DEFAULTS.managerInternalUrl
@@ -134,6 +200,12 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): EnvConf
                       : managerRaw,
         }),
     };
+}
+
+function readString(env: NodeJS.ProcessEnv, name: string, fallback: string): string {
+    const raw = env[name];
+    if (raw === undefined || raw === '') return fallback;
+    return raw;
 }
 
 function readInt(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
