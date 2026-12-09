@@ -357,7 +357,7 @@ function readUpstream(
         socket.off('data', onData);
         const text = header.subarray(0, marker).toString('utf8');
         const rest = header.subarray(marker + 4);
-        let parsed: { status: number; headers: Record<string, string> };
+        let parsed: { status: number; headers: UpstreamHeaders };
         try {
             parsed = parseHead(text);
         } catch {
@@ -375,12 +375,12 @@ function readUpstream(
 function openUpstream(
     socket: Socket,
     req: Request,
-    parsed: { status: number; headers: Record<string, string> },
+    parsed: { status: number; headers: UpstreamHeaders },
     rest: Buffer,
     finish: (response: Response) => void,
     fail: () => void,
 ): void {
-    const gzip = (parsed.headers['content-encoding'] ?? '').toLowerCase().includes('gzip');
+    const gzip = headerJoined(parsed.headers, 'content-encoding').toLowerCase().includes('gzip');
     const keepLength = req.method === 'HEAD' || !statusHasBody(parsed.status);
     const headers = clientHeaders(parsed.headers, keepLength && !gzip);
     const destroy = (): void => {
@@ -392,7 +392,7 @@ function openUpstream(
         return;
     }
     const source = new BodySource(socket, parsed.headers, rest);
-    if (!gzip || parsed.headers['content-length'] === '0') {
+    if (!gzip || headerJoined(parsed.headers, 'content-length') === '0') {
         finish(new Response(byteStream(source, destroy), { status: parsed.status, headers }));
         return;
     }
@@ -441,14 +441,13 @@ class BodySource {
 
     constructor(
         private readonly socket: Socket,
-        headers: Record<string, string>,
+        headers: UpstreamHeaders,
         initial: Buffer,
     ) {
-        this.chunked = (headers['transfer-encoding'] ?? '').toLowerCase().includes('chunked');
-        const length = headers['content-length'];
-        this.remaining =
-            !this.chunked && length !== undefined && length !== '' ? Number(length) : null;
-        if ((headers['content-encoding'] ?? '').toLowerCase().includes('gzip')) {
+        this.chunked = headerJoined(headers, 'transfer-encoding').toLowerCase().includes('chunked');
+        const length = headerJoined(headers, 'content-length');
+        this.remaining = !this.chunked && length !== '' ? Number(length) : null;
+        if (headerJoined(headers, 'content-encoding').toLowerCase().includes('gzip')) {
             this.gunzip = createGunzip();
             this.gunzip.on('data', (chunk: Buffer) => {
                 this.queue.push(chunk);
@@ -650,30 +649,38 @@ function byteStream(
     );
 }
 
-function parseHead(text: string): { status: number; headers: Record<string, string> } {
+/** Repeated headers stay as a list. Joining them would merge `Set-Cookie`. */
+type UpstreamHeaders = Record<string, string[]>;
+
+function headerJoined(headers: UpstreamHeaders, name: string): string {
+    return (headers[name] ?? []).join(', ');
+}
+
+function parseHead(text: string): { status: number; headers: UpstreamHeaders } {
     const lines = text.split('\r\n');
     const statusLine = lines[0] ?? '';
     const status = Number(statusLine.split(' ')[1] ?? '502');
-    const headers: Record<string, string> = {};
+    const headers: UpstreamHeaders = {};
     for (const line of lines.slice(1)) {
         const index = line.indexOf(':');
         if (index === -1) continue;
         const key = line.slice(0, index).trim().toLowerCase();
         const value = line.slice(index + 1).trim();
-        const previous = headers[key];
-        headers[key] = previous === undefined ? value : `${previous}, ${value}`;
+        const list = headers[key] ?? [];
+        list.push(value);
+        headers[key] = list;
     }
     return { status, headers };
 }
 
-function clientHeaders(raw: Record<string, string>, keepLength: boolean): Headers {
+function clientHeaders(raw: UpstreamHeaders, keepLength: boolean): Headers {
     const headers = new Headers();
-    for (const [key, value] of Object.entries(raw)) {
+    for (const [key, values] of Object.entries(raw)) {
         if (HOP_BY_HOP.includes(key) || key === 'content-encoding' || key === 'transfer-encoding') {
             continue;
         }
         if (key === 'content-length' && !keepLength) continue;
-        headers.append(key, value);
+        for (const value of values) headers.append(key, value);
     }
     return headers;
 }

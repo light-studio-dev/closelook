@@ -271,6 +271,44 @@ describe('preview gateway', () => {
         }
     });
 
+    test('forwards each Set-Cookie header separately', async () => {
+        const cookies = createHttpServer((_req, res) => {
+            res.writeHead(200, {
+                'content-type': 'text/plain',
+                'set-cookie': ['a=1', 'b=2', 'c=3'],
+            });
+            res.end('ok');
+        });
+        await listen(cookies);
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const host = `${SANDBOX_ID}.sbx.localhost`;
+                        const page = await rawRequest(
+                            agent.port,
+                            `GET / HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
+                        );
+                        expect(page.status).toBe(200);
+                        const lines = page.head
+                            .split('\r\n')
+                            .filter((line) => line.toLowerCase().startsWith('set-cookie:'))
+                            .map((line) => line.toLowerCase());
+                        expect(lines).toEqual([
+                            'set-cookie: a=1',
+                            'set-cookie: b=2',
+                            'set-cookie: c=3',
+                        ]);
+                    },
+                    { previewHost: hostName(), devPort: portOf(cookies) },
+                );
+            });
+        } finally {
+            cookies.close();
+        }
+    });
+
     test('keeps the upstream content-length on HEAD and rejects a duplicate Host', async () => {
         let sawProxyAuthorization = false;
         const head = createHttpServer((req, res) => {

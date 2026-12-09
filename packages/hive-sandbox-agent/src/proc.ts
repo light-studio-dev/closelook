@@ -13,7 +13,8 @@ const DRAIN_GRACE_MS = 100;
 
 const PIPE_NONBLOCK = 0x800;
 const PIPE_CLOEXEC = 0x8_0000;
-const READ_SIZE = 16 * 1024;
+const READ_SIZE = 256 * 1024;
+const F_SETPIPE_SZ = 1031;
 
 // Bun's child-process pipes read ahead into the heap even when paused. These
 // fds stay in the kernel until we read them, so a slow subscriber blocks the
@@ -51,6 +52,9 @@ function openBytePipe(): BytePipe {
         pipeSymbols.close(writeFd);
         throw new Error('fcntl failed');
     }
+    // Best effort: a larger kernel buffer means fewer wakeups. Userspace still
+    // stops at PENDING_CAP, so a slow subscriber does not hold the whole stream.
+    pipeSymbols.fcntl(readFd, F_SETPIPE_SZ, 1024 * 1024);
     return { readFd, writeFd };
 }
 
@@ -188,9 +192,6 @@ export function spawnShell(options: ShellOptions): ShellHandle {
             if (item.recordStdout) stdout.append(text);
             if (options.onData !== undefined) await options.onData(text);
         }
-        // Let ping and other timers run between bursts. A tight drain loop
-        // otherwise occupies the event loop for the whole flood.
-        await delay(0);
     };
 
     const schedule = (): void => {
@@ -201,10 +202,11 @@ export function spawnShell(options: ShellOptions): ShellHandle {
                 await drainPending();
             } finally {
                 pumping = false;
-                // Bytes can arrive while `delay(0)` is pending. They are already
-                // queued, so reading the pipe again would not see them.
-                if (!stopped && pending.length > 0) schedule();
-                else if (!stopped) pumpStreams();
+                if (!stopped && !finishing && !sawExit && pending.length > 0) schedule();
+                else if (!stopped && !finishing && !sawExit) {
+                    hot = pumpStreams();
+                    arm();
+                }
             }
         });
     };
@@ -221,21 +223,52 @@ export function spawnShell(options: ShellOptions): ShellHandle {
         return pulled;
     };
 
-    // Non-blocking reads. Past the cap the kernel pipe fills and the child
-    // blocks. After the shell exits, only the bounded exit path reads, so a
-    // background writer that still holds the pipe cannot pin the RPC open.
-    const pumpStreams = (): void => {
-        if (finishing || stopped || sawExit || pumping) return;
-        if (
+    // Non-blocking reads. Each wakeup drains until EAGAIN or the cap. Past the
+    // cap the kernel pipe fills and the child blocks. After the shell exits,
+    // only the bounded exit path reads, so a background writer cannot pin the RPC.
+    const pumpStreams = (): boolean => {
+        if (finishing || stopped || sawExit || pumping) return false;
+        const got =
             takeReady(outPipe.readFd, outDecoder, true) ||
-            takeReady(errPipe.readFd, errDecoder, false)
-        ) {
-            schedule();
-        }
+            takeReady(errPipe.readFd, errDecoder, false);
+        if (got) schedule();
+        return got;
     };
 
-    const poll = setInterval(pumpStreams, 10);
-    poll.unref();
+    // Immediate wakeups while bytes are flowing; a slow poll only after EAGAIN
+    // so an idle command does not spin the event loop.
+    let wake: (() => void) | null = null;
+    let hot = true;
+    const disarm = (): void => {
+        if (wake === null) return;
+        wake();
+        wake = null;
+    };
+    const arm = (): void => {
+        if (wake !== null || finishing || stopped || sawExit) return;
+        const fire = (): void => {
+            wake = null;
+            if (finishing || stopped || sawExit) return;
+            const got = pumpStreams();
+            if (finishing || stopped || sawExit || pumping) return;
+            hot = got;
+            arm();
+        };
+        if (hot) {
+            const handle = setImmediate(fire);
+            handle.unref();
+            wake = () => {
+                clearImmediate(handle);
+            };
+        } else {
+            const handle = setTimeout(fire, 10);
+            handle.unref();
+            wake = () => {
+                clearTimeout(handle);
+            };
+        }
+    };
+    arm();
 
     // Detached children are their own group leaders. Remember that id: after the
     // leader exits, /proc is gone, but kill(-pgid) still reaches the group.
@@ -263,7 +296,7 @@ export function spawnShell(options: ShellOptions): ShellHandle {
         // The shell's own exit does not kill the group. `nohup server &` keeps
         // running. Timeout and kill() still signal the group recorded at spawn.
         stopped = true;
-        clearInterval(poll);
+        disarm();
         closeFd(outPipe.readFd);
         closeFd(errPipe.readFd);
         const restOut = outDecoder.decode();
