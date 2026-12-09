@@ -1,3 +1,4 @@
+import { closeSync, constants, openSync } from 'node:fs';
 import { dlopen, FFIType, ptr, read as readMemory } from 'bun:ffi';
 
 /**
@@ -45,7 +46,11 @@ export interface PtyMaster {
     readonly slave: string;
     resize(cols: number, rows: number): void;
     write(data: string): void;
-    /** One non-blocking drain. `null` means the slave has gone. */
+    /**
+     * One non-blocking drain. `null` means this master was closed.
+     * EOF and EIO do not close it: the kernel drops unread output when the
+     * last slave fd closes, so the session holds one until `close()`.
+     */
     read(): Uint8Array | null;
     close(): void;
 }
@@ -84,11 +89,17 @@ class Master implements PtyMaster {
     private readonly pollfd = new Uint8Array(8);
     private readonly scratch = new Uint8Array(16 * 1024);
     private pending: Buffer = Buffer.alloc(0);
+    /** Kept open so shell exit does not discard unread output. */
+    private readonly slaveFd: number;
 
     constructor(
         private readonly fd: number,
         readonly slave: string,
-    ) {}
+    ) {
+        // O_NOCTTY: this fd must not become the agent's controlling terminal.
+        // O_CLOEXEC is 0x80000 on Linux; this @types/node build does not name it.
+        this.slaveFd = openSync(slave, constants.O_RDWR | constants.O_NOCTTY | 0x8_0000);
+    }
 
     resize(cols: number, rows: number): void {
         if (this.closed) return;
@@ -123,10 +134,9 @@ class Master implements PtyMaster {
                 if (total >= this.scratch.length) break;
                 continue;
             }
-            const code = errno();
-            if (n < 0n && (code === EAGAIN || code === EINTR)) break;
-            this.close();
-            return null;
+            // Hangup can arrive before the child-exit handler drains. Closing
+            // here would drop the slave fd and the bytes still in the PTY.
+            break;
         }
         if (parts.length === 0) return new Uint8Array(0);
         if (parts.length === 1) return parts[0] ?? new Uint8Array(0);
@@ -142,6 +152,11 @@ class Master implements PtyMaster {
     close(): void {
         if (this.closed) return;
         this.closed = true;
+        try {
+            closeSync(this.slaveFd);
+        } catch {
+            /* Already closed. */
+        }
         symbols.close(this.fd);
     }
 

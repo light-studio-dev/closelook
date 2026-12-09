@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { connect as connectTcp } from 'node:net';
-import type { Readable } from 'node:stream';
+import { dlopen, FFIType, ptr } from 'bun:ffi';
 
 import { OutputBuffer } from './output-buffer';
 import { scrubEnv } from './scrub';
@@ -10,6 +10,59 @@ import { scrubEnv } from './scrub';
 const MAX_TIMEOUT_MS = 2_147_483_647;
 /** After the shell exits, keep reading so a background writer cannot hold the RPC. */
 const DRAIN_GRACE_MS = 100;
+
+const PIPE_NONBLOCK = 0x800;
+const PIPE_CLOEXEC = 0x8_0000;
+const READ_SIZE = 16 * 1024;
+
+// Bun's child-process pipes read ahead into the heap even when paused. These
+// fds stay in the kernel until we read them, so a slow subscriber blocks the
+// child instead of growing RSS.
+const F_GETFL = 3;
+const F_SETFL = 4;
+
+const pipeLib = dlopen('libc.so.6', {
+    pipe2: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+    fcntl: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+    read: { args: [FFIType.i32, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
+    close: { args: [FFIType.i32], returns: FFIType.i32 },
+});
+const pipeSymbols = pipeLib.symbols;
+const pipeScratch = Buffer.alloc(READ_SIZE);
+
+interface BytePipe {
+    readFd: number;
+    writeFd: number;
+}
+
+function openBytePipe(): BytePipe {
+    const ids = new Int32Array(2);
+    // CLOEXEC only. The child's write end must block when the buffer is full;
+    // O_NONBLOCK would make `head` fail with EAGAIN instead of waiting.
+    if (pipeSymbols.pipe2(ptr(new Uint8Array(ids.buffer)), PIPE_CLOEXEC) !== 0) {
+        throw new Error('pipe2 failed');
+    }
+    const readFd = ids[0];
+    const writeFd = ids[1];
+    if (readFd === undefined || writeFd === undefined) throw new Error('pipe2 failed');
+    const flags = pipeSymbols.fcntl(readFd, F_GETFL, 0);
+    if (flags < 0 || pipeSymbols.fcntl(readFd, F_SETFL, flags | PIPE_NONBLOCK) !== 0) {
+        pipeSymbols.close(readFd);
+        pipeSymbols.close(writeFd);
+        throw new Error('fcntl failed');
+    }
+    return { readFd, writeFd };
+}
+
+function readPipe(fd: number): Buffer | null {
+    const n = pipeSymbols.read(fd, ptr(pipeScratch), BigInt(pipeScratch.length));
+    if (n > 0n) return Buffer.from(pipeScratch.subarray(0, Number(n)));
+    return null;
+}
+
+function closeFd(fd: number): void {
+    pipeSymbols.close(fd);
+}
 
 const SIGNALS: Record<string, number> = {
     SIGHUP: 1,
@@ -82,40 +135,62 @@ export function spawnShell(options: ShellOptions): ShellHandle {
         finish(127);
         return deadHandle(stdout, output, exited);
     }
-    const child = spawn(program, argv.slice(1), {
-        cwd: options.cwd,
-        env,
-        detached: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    let outPipe: BytePipe;
+    let errPipe: BytePipe;
+    try {
+        outPipe = openBytePipe();
+        errPipe = openBytePipe();
+    } catch {
+        finish(127);
+        return deadHandle(stdout, output, exited);
+    }
+    let child;
+    try {
+        child = spawn(program, argv.slice(1), {
+            cwd: options.cwd,
+            env,
+            detached: true,
+            stdio: ['ignore', outPipe.writeFd, errPipe.writeFd],
+        });
+    } catch (error) {
+        closeFd(outPipe.readFd);
+        closeFd(outPipe.writeFd);
+        closeFd(errPipe.readFd);
+        closeFd(errPipe.writeFd);
+        output.append(`${error instanceof Error ? error.message : 'spawn failed'}\n`);
+        finish(127);
+        return deadHandle(stdout, output, exited);
+    }
+    // The child has its own copies. Closing these lets a normal exit deliver EOF.
+    closeFd(outPipe.writeFd);
+    closeFd(errPipe.writeFd);
 
     const outDecoder = new TextDecoder('utf-8');
     const errDecoder = new TextDecoder('utf-8');
     const pending: Array<{ decoder: TextDecoder; chunk: Buffer; recordStdout: boolean }> = [];
+    // A slow subscriber must not queue the child's whole output in this process.
+    const PENDING_CAP = 256 * 1024;
+    let pendingBytes = 0;
     let pumping = false;
     let stopped = false;
     let finishing = false;
     let sawExit = false;
     let chain: Promise<void> = Promise.resolve();
 
-    const resume = (): void => {
-        // After the shell exits, resuming would follow a background writer that
-        // still holds the pipe. The exit path reads only what is already buffered.
-        if (stopped || sawExit) return;
-        if (child.stdout.isPaused()) child.stdout.resume();
-        if (child.stderr.isPaused()) child.stderr.resume();
-    };
-
     const drainPending = async (): Promise<void> => {
         while (pending.length > 0) {
             const item = pending.shift();
             if (item === undefined) break;
+            pendingBytes -= item.chunk.length;
             const text = item.decoder.decode(item.chunk, { stream: true });
             if (text === '') continue;
             output.append(text);
             if (item.recordStdout) stdout.append(text);
             if (options.onData !== undefined) await options.onData(text);
         }
+        // Let ping and other timers run between bursts. A tight drain loop
+        // otherwise occupies the event loop for the whole flood.
+        await delay(0);
     };
 
     const schedule = (): void => {
@@ -126,26 +201,41 @@ export function spawnShell(options: ShellOptions): ShellHandle {
                 await drainPending();
             } finally {
                 pumping = false;
-                if (pending.length > 0 && !stopped) schedule();
-                else resume();
+                // Bytes can arrive while `delay(0)` is pending. They are already
+                // queued, so reading the pipe again would not see them.
+                if (!stopped && pending.length > 0) schedule();
+                else if (!stopped) pumpStreams();
             }
         });
     };
 
-    const enqueue = (decoder: TextDecoder, chunk: Buffer, recordStdout: boolean): void => {
-        if (finishing) return;
-        pending.push({ decoder, chunk, recordStdout });
-        child.stdout.pause();
-        child.stderr.pause();
-        schedule();
+    const takeReady = (fd: number, decoder: TextDecoder, recordStdout: boolean): boolean => {
+        let pulled = false;
+        while (pendingBytes < PENDING_CAP) {
+            const bytes = readPipe(fd);
+            if (bytes === null) break;
+            pendingBytes += bytes.length;
+            pending.push({ decoder, chunk: bytes, recordStdout });
+            pulled = true;
+        }
+        return pulled;
     };
 
-    listen(child.stdout, (chunk) => {
-        enqueue(outDecoder, chunk, true);
-    });
-    listen(child.stderr, (chunk) => {
-        enqueue(errDecoder, chunk, false);
-    });
+    // Non-blocking reads. Past the cap the kernel pipe fills and the child
+    // blocks. After the shell exits, only the bounded exit path reads, so a
+    // background writer that still holds the pipe cannot pin the RPC open.
+    const pumpStreams = (): void => {
+        if (finishing || stopped || sawExit || pumping) return;
+        if (
+            takeReady(outPipe.readFd, outDecoder, true) ||
+            takeReady(errPipe.readFd, errDecoder, false)
+        ) {
+            schedule();
+        }
+    };
+
+    const poll = setInterval(pumpStreams, 10);
+    poll.unref();
 
     // Detached children are their own group leaders. Remember that id: after the
     // leader exits, /proc is gone, but kill(-pgid) still reaches the group.
@@ -173,16 +263,9 @@ export function spawnShell(options: ShellOptions): ShellHandle {
         // The shell's own exit does not kill the group. `nohup server &` keeps
         // running. Timeout and kill() still signal the group recorded at spawn.
         stopped = true;
-        try {
-            child.stdout.destroy();
-        } catch {
-            /* The pipe is already closed. */
-        }
-        try {
-            child.stderr.destroy();
-        } catch {
-            /* The pipe is already closed. */
-        }
+        clearInterval(poll);
+        closeFd(outPipe.readFd);
+        closeFd(errPipe.readFd);
         const restOut = outDecoder.decode();
         const restErr = errDecoder.decode();
         if (restOut !== '') {
@@ -201,34 +284,30 @@ export function spawnShell(options: ShellOptions): ShellHandle {
 
     // 'close' waits until every inherited pipe closes. A background job or a
     // setsid daemon can hold them forever, so the RPC finishes on 'exit'.
-    const pullBuffered = (): void => {
-        const take = (stream: Readable, decoder: TextDecoder, recordStdout: boolean): void => {
-            while (stream.readableLength > 0) {
-                const chunk: unknown = stream.read();
-                if (chunk === null) break;
-                enqueue(
-                    decoder,
-                    typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer),
-                    recordStdout,
-                );
-            }
-        };
-        take(child.stdout, outDecoder, true);
-        take(child.stderr, errDecoder, false);
-    };
-
     child.on('exit', (code, signal) => {
         sawExit = true;
         const exitCode = timedOut ? 124 : (code ?? exitFromSignal(signal));
         const grace = setTimeout(() => {
             // Wait out the subscriber, then take bytes already sitting in the
-            // pipe buffer. Do not keep reading a background job that holds it.
+            // pipe buffer. A few extra reads cover the tail; they stop even if
+            // a background job is still writing.
+            let extras = 0;
             const settle = (): void => {
                 void chain.then(
                     () => {
                         if (finishing) return;
-                        pullBuffered();
                         if (pending.length > 0 || pumping) {
+                            if (!pumping && pending.length > 0) schedule();
+                            settle();
+                            return;
+                        }
+                        const pulled =
+                            extras < 4 &&
+                            (takeReady(outPipe.readFd, outDecoder, true) ||
+                                takeReady(errPipe.readFd, errDecoder, false));
+                        if (pulled) {
+                            extras += 1;
+                            schedule();
                             settle();
                             return;
                         }
@@ -278,15 +357,6 @@ function deadHandle(
         exited,
         kill: () => Promise.resolve(),
     };
-}
-
-function listen(stream: Readable, onChunk: (chunk: Buffer) => void): void {
-    stream.on('data', (chunk: Buffer | string) => {
-        onChunk(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-    });
-    stream.on('error', () => {
-        /* The close handler reports the process result. */
-    });
 }
 
 function exitFromSignal(signal: NodeJS.Signals | null): number {

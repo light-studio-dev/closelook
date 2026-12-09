@@ -188,7 +188,9 @@ export class DevTask {
     private reportBusyPort(): void {
         if (this.reportedBusy) return;
         this.reportedBusy = true;
-        console.error(`hive-sandbox-agent: port ${String(this.config.devPort)} is busy`);
+        const line = `port ${String(this.config.devPort)} is busy`;
+        console.error(`hive-sandbox-agent: ${line}`);
+        void this.note(`${line}\n`);
     }
 
     private async note(text: string): Promise<void> {

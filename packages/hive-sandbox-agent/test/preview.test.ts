@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { connect as connectTcp, createServer } from 'node:net';
 import { gzipSync } from 'node:zlib';
@@ -310,6 +311,158 @@ describe('preview gateway', () => {
         }
     });
 
+    test('forwards POST bodies of both framings in full', async () => {
+        const upload = createHttpServer((req, res) => {
+            const hash = createHash('sha256');
+            let total = 0;
+            req.on('data', (chunk: Buffer) => {
+                total += chunk.length;
+                hash.update(chunk);
+            });
+            req.on('end', () => {
+                const body = JSON.stringify({
+                    total,
+                    hash: hash.digest('hex'),
+                    contentLength: req.headers['content-length'] ?? null,
+                    transferEncoding: req.headers['transfer-encoding'] ?? null,
+                });
+                res.writeHead(200, {
+                    'content-type': 'application/json',
+                    'content-length': String(Buffer.byteLength(body)),
+                });
+                res.end(body);
+            });
+        });
+        await listen(upload);
+        const blob = randomBytes(20 * 1024 * 1024);
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const host = `${SANDBOX_ID}.sbx.localhost`;
+                        const sizes = [
+                            512 * 1024,
+                            2 * 1024 * 1024,
+                            5 * 1024 * 1024,
+                            20 * 1024 * 1024,
+                        ];
+                        for (const size of sizes) {
+                            const body = blob.subarray(0, size);
+                            const digest = createHash('sha256').update(body).digest('hex');
+                            const counted = await postBytes(agent.port, host, body, 'length');
+                            expect(counted.total).toBe(size);
+                            expect(counted.hash).toBe(digest);
+                            expect(counted.contentLength).toBe(String(size));
+                            const chunked = await postBytes(agent.port, host, body, 'chunked');
+                            expect(chunked.total).toBe(size);
+                            expect(chunked.hash).toBe(digest);
+                        }
+                    },
+                    { previewHost: hostName(), devPort: portOf(upload) },
+                );
+            });
+        } finally {
+            upload.close();
+        }
+    }, 60_000);
+
+    test('aborts the upstream when the preview client disconnects', async () => {
+        const total = 32 * 1024 * 1024;
+        let sent = 0;
+        let upstreamClosed = false;
+        const flood = createHttpServer((req, res) => {
+            req.on('aborted', () => {
+                upstreamClosed = true;
+            });
+            req.on('close', () => {
+                if (sent < total) upstreamClosed = true;
+            });
+            res.writeHead(200, { 'content-type': 'application/octet-stream' });
+            // Slow enough that the client can hang up before the body finishes,
+            // fast enough that a proxy which buffers the whole response still
+            // pulls well past a single window.
+            const chunk = Buffer.alloc(64 * 1024, 9);
+            const write = (): void => {
+                if (res.destroyed || sent >= total) {
+                    if (sent >= total) res.end();
+                    return;
+                }
+                const ok = res.write(chunk);
+                sent += chunk.length;
+                if (!ok) res.once('drain', write);
+                else setTimeout(write, 5);
+            };
+            write();
+        });
+        await listen(flood);
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const host = `${SANDBOX_ID}.sbx.localhost`;
+                        const socket = await openGet(agent.port, host, '/flood');
+                        const before = process.memoryUsage().rss;
+                        socket.destroy();
+                        const start = Date.now();
+                        while (!upstreamClosed && Date.now() - start < 2000) await pause(20);
+                        expect(upstreamClosed).toBe(true);
+                        expect(sent).toBeLessThan(total);
+                        expect(process.memoryUsage().rss - before).toBeLessThan(32 * 1024 * 1024);
+                    },
+                    { previewHost: hostName(), devPort: portOf(flood) },
+                );
+            });
+        } finally {
+            flood.close();
+        }
+    });
+
+    test('treats an empty gzip body as empty, and rejects two different Host headers', async () => {
+        const empty = createHttpServer((req, res) => {
+            if (req.url === '/empty') {
+                res.writeHead(204, { 'content-encoding': 'gzip' });
+                res.end();
+                return;
+            }
+            res.writeHead(304, { 'content-encoding': 'gzip' });
+            res.end();
+        });
+        await listen(empty);
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const host = `${SANDBOX_ID}.sbx.localhost`;
+                        const noContent = await rawRequest(
+                            agent.port,
+                            `GET /empty HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
+                        );
+                        expect(noContent.status).toBe(204);
+                        expect(noContent.body).not.toContain('gzip');
+                        const notModified = await rawRequest(
+                            agent.port,
+                            `GET /cached HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
+                        );
+                        expect(notModified.status).toBe(304);
+                        expect(notModified.body).not.toContain('dev server is not ready');
+                        const split = await rawRequest(
+                            agent.port,
+                            `GET / HTTP/1.1\r\nHost: ${host}:${String(agent.port)}\r\nHost: evil.example\r\nConnection: close\r\n\r\n`,
+                        );
+                        expect(split.status).toBe(400);
+                        expect(split.body).not.toContain('TypeError');
+                    },
+                    { previewHost: hostName(), devPort: portOf(empty) },
+                );
+            });
+        } finally {
+            empty.close();
+        }
+    });
+
     test('answers 502 until the dev port accepts a connection', async () => {
         const devPort = await closedPort();
         await withWorkspace(async (dir) => {
@@ -582,6 +735,136 @@ function listen(server: ReturnType<typeof createHttpServer>): Promise<void> {
 function portOf(server: ReturnType<typeof createHttpServer>): number {
     const address = server.address();
     return typeof address === 'object' && address !== null ? address.port : 0;
+}
+
+interface UploadReport {
+    total: number;
+    hash: string;
+    contentLength: string | null;
+    transferEncoding: string | null;
+}
+
+function pause(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+        setTimeout(resolve, ms);
+    });
+}
+
+function postBytes(
+    port: number,
+    host: string,
+    body: Buffer,
+    framing: 'length' | 'chunked',
+): Promise<UploadReport> {
+    const head =
+        framing === 'length'
+            ? `POST /up HTTP/1.1\r\nHost: ${host}\r\nContent-Length: ${String(body.length)}\r\nConnection: close\r\n\r\n`
+            : `POST /up HTTP/1.1\r\nHost: ${host}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n`;
+    const payload = framing === 'length' ? body : encodeChunks(body);
+    return new Promise((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let settled = false;
+        const socket = connectTcp(port, '127.0.0.1', () => {
+            socket.write(head);
+            writeBuffer(socket, payload).catch(reject);
+        });
+        const timer = setTimeout(() => {
+            socket.destroy();
+            reject(new Error(`upload timed out after ${String(body.length)} bytes (${framing})`));
+        }, 20000);
+        const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const raw = Buffer.concat(chunks);
+            const marker = raw.indexOf('\r\n\r\n');
+            const headText = marker === -1 ? '' : raw.subarray(0, marker).toString('utf8');
+            const rest = marker === -1 ? Buffer.alloc(0) : raw.subarray(marker + 4);
+            const match = /content-length:\s*(\d+)/i.exec(headText);
+            const size = match?.[1] === undefined ? rest.length : Number(match[1]);
+            const json = JSON.parse(rest.subarray(0, size).toString('utf8')) as UploadReport;
+            resolve(json);
+        };
+        socket.on('data', (chunk: Buffer) => {
+            chunks.push(chunk);
+            const raw = Buffer.concat(chunks);
+            const marker = raw.indexOf('\r\n\r\n');
+            if (marker === -1) return;
+            const headText = raw.subarray(0, marker).toString('utf8');
+            const match = /content-length:\s*(\d+)/i.exec(headText);
+            if (match?.[1] !== undefined && raw.length >= marker + 4 + Number(match[1])) {
+                socket.destroy();
+                finish();
+            }
+        });
+        socket.on('error', (error) => {
+            clearTimeout(timer);
+            reject(error);
+        });
+    });
+}
+
+function encodeChunks(body: Buffer): Buffer {
+    const parts: Buffer[] = [];
+    const step = 64 * 1024;
+    for (let offset = 0; offset < body.length; offset += step) {
+        const slice = body.subarray(offset, Math.min(body.length, offset + step));
+        parts.push(Buffer.from(`${slice.length.toString(16)}\r\n`));
+        parts.push(slice);
+        parts.push(Buffer.from('\r\n'));
+    }
+    parts.push(Buffer.from('0\r\n\r\n'));
+    return Buffer.concat(parts);
+}
+
+function writeBuffer(socket: ReturnType<typeof connectTcp>, data: Buffer): Promise<void> {
+    return new Promise((resolve, reject) => {
+        let offset = 0;
+        const write = (): void => {
+            while (offset < data.length) {
+                const slice = data.subarray(offset, Math.min(data.length, offset + 64 * 1024));
+                const ok = socket.write(slice);
+                offset += slice.length;
+                if (!ok) {
+                    socket.once('drain', write);
+                    return;
+                }
+            }
+            resolve();
+        };
+        socket.once('error', reject);
+        write();
+    });
+}
+
+function openGet(
+    port: number,
+    host: string,
+    requestPath: string,
+): Promise<ReturnType<typeof connectTcp>> {
+    return new Promise((resolve, reject) => {
+        let pending = Buffer.alloc(0);
+        const socket = connectTcp(port, '127.0.0.1', () => {
+            socket.write(
+                `GET ${requestPath} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
+            );
+        });
+        const timer = setTimeout(() => {
+            socket.destroy();
+            reject(new Error('timed out waiting for response headers'));
+        }, 3000);
+        socket.on('data', (chunk: Buffer) => {
+            pending = Buffer.concat([pending, chunk]);
+            if (!pending.includes('\r\n\r\n')) return;
+            clearTimeout(timer);
+            socket.pause();
+            resolve(socket);
+        });
+        socket.on('error', (error) => {
+            clearTimeout(timer);
+            reject(error);
+        });
+    });
 }
 
 function closedPort(): Promise<number> {

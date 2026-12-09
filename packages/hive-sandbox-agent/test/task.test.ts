@@ -192,6 +192,10 @@ describe('dev task', () => {
                         ) {
                             throw new Error(JSON.stringify(lines));
                         }
+                        const opened = asRecord(
+                            (await client.call('task.open', { id: 'dev' })).result,
+                        );
+                        expect(String(opened.output)).toContain(`port ${String(devPort)} is busy`);
                         await client.call('task.stop', { id: 'dev' });
                         client.close();
                     },

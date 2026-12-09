@@ -107,8 +107,13 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
             }
             let allowed = false;
             try {
-                const presented = requestHostname(req);
-                if (presented.includes(',')) return text('Bad Request', 400);
+                // Bun joins repeated Host headers into one value. Stripping the
+                // port first can hide the comma when only the first host has one
+                // (`a.example:13500, b.example`), and the proxy then throws 500.
+                const rawHost = req.headers.get('host') ?? '';
+                if (rawHost.includes(',') || rawHost.includes('\n') || rawHost.includes('\0')) {
+                    return text('Bad Request', 400);
+                }
                 allowed = hostAllowed(req, config.previewHost);
             } catch {
                 return text('Bad Request', 400);

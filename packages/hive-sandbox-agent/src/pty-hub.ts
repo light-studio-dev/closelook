@@ -228,7 +228,8 @@ export class PtyHub {
 
     /**
      * Read whatever the shell wrote before it exited, publish it, then notify
-     * `pty.exit`. Closing the master first drops that tail.
+     * `pty.exit`. The slave fd stays open across this drain; `release()` closes
+     * it. Closing it earlier lets the kernel discard unread PTY output.
      */
     private async finishSession(session: Session, exitCode: number): Promise<void> {
         const deadline = Date.now() + 200;

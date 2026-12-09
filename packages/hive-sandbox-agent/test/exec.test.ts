@@ -4,7 +4,7 @@ import { describe, expect, test } from 'bun:test';
 
 import { AGENT_ERROR_CODE } from '@onlook/hive-sandbox-contract';
 
-import { inspectPid } from '../src/proc';
+import { inspectPid, spawnShell } from '../src/proc';
 import { AgentClient, expectError } from './client';
 import { withAgent, withWorkspace } from './helpers';
 
@@ -228,6 +228,38 @@ describe('commands', () => {
                 client.close();
             });
         });
+    });
+
+    test('a stalled subscriber does not buffer the command or stall the agent', async () => {
+        const before = process.memoryUsage().rss;
+        let release: () => void = () => undefined;
+        let held = false;
+        const handle = spawnShell({
+            command: 'head -c 8000000 /dev/zero',
+            cwd: '/tmp',
+            env: process.env,
+            cap: 512 * 1024,
+            onData: async () => {
+                if (held) return;
+                held = true;
+                await new Promise<void>((resolve) => {
+                    release = resolve;
+                });
+            },
+        });
+        await new Promise((resolve) => {
+            setTimeout(resolve, 300);
+        });
+        const growth = process.memoryUsage().rss - before;
+        const started = Date.now();
+        await new Promise((resolve) => {
+            setTimeout(resolve, 0);
+        });
+        expect(Date.now() - started).toBeLessThan(200);
+        expect(growth).toBeLessThan(8 * 1024 * 1024);
+        release();
+        const code = await handle.exited;
+        expect(code).toBe(0);
     });
 
     test('drops finished background processes so the table does not fill', async () => {
