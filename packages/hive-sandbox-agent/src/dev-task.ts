@@ -9,7 +9,7 @@ import type { Workspace } from './paths';
 import type { ShellHandle } from './proc';
 import { AgentError } from './errors';
 import { OutputBuffer } from './output-buffer';
-import { listensOnPort, spawnShell, waitForPortQuiet } from './proc';
+import { isPortListening, listensOnPort, spawnShell, waitForPortQuiet } from './proc';
 import { scrubEnv } from './scrub';
 import { publishChunks, Subscribers } from './subscribers';
 
@@ -26,6 +26,7 @@ export class DevTask {
     private handle: ShellHandle | null = null;
     private setupHandle: ShellHandle | null = null;
     private poll: ReturnType<typeof setTimeout> | null = null;
+    private reportedBusy = false;
     private gate: Promise<void> = Promise.resolve();
     private readonly buffer: OutputBuffer;
     private readonly subs = new Subscribers();
@@ -98,6 +99,7 @@ export class DevTask {
     private begin(): number {
         this.generation += 1;
         this.state = 'starting';
+        this.reportedBusy = false;
         this.clearPoll();
         return this.generation;
     }
@@ -115,6 +117,8 @@ export class DevTask {
         }
         if (generation !== this.generation) return;
         // The previous listener must be gone before a new process can bind the port.
+        // A port held by something else is not a reason to stay silent for the whole wait.
+        if (isPortListening(this.config.devPort)) this.reportBusyPort();
         await waitForPortQuiet(this.config.devPort, 2000);
         if (generation !== this.generation) return;
         const handle = spawnShell({
@@ -147,6 +151,7 @@ export class DevTask {
                 this.state = 'running';
                 return;
             }
+            if (isPortListening(this.config.devPort)) this.reportBusyPort();
             this.poll = setTimeout(tick, 150);
             this.poll.unref();
         };
@@ -178,6 +183,12 @@ export class DevTask {
         } finally {
             if (this.setupHandle === handle) this.setupHandle = null;
         }
+    }
+
+    private reportBusyPort(): void {
+        if (this.reportedBusy) return;
+        this.reportedBusy = true;
+        console.error(`hive-sandbox-agent: port ${String(this.config.devPort)} is busy`);
     }
 
     private async note(text: string): Promise<void> {

@@ -154,11 +154,8 @@ class Master implements PtyMaster {
         if (ready < 0 && errno() === EINTR) return false;
         if (ready <= 0) return false;
         const revents = view.getInt16(6, true);
-        if ((revents & POLLIN) === 0) {
-            this.close();
-            return false;
-        }
-        return true;
+        // POLLHUP can arrive with unread bytes. Close only after read() sees EOF.
+        return revents !== 0;
     }
 
     private flush(bytes: Uint8Array): Buffer {

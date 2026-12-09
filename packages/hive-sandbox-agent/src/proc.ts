@@ -95,10 +95,13 @@ export function spawnShell(options: ShellOptions): ShellHandle {
     let pumping = false;
     let stopped = false;
     let finishing = false;
+    let sawExit = false;
     let chain: Promise<void> = Promise.resolve();
 
     const resume = (): void => {
-        if (stopped) return;
+        // After the shell exits, resuming would follow a background writer that
+        // still holds the pipe. The exit path reads only what is already buffered.
+        if (stopped || sawExit) return;
         if (child.stdout.isPaused()) child.stdout.resume();
         if (child.stderr.isPaused()) child.stderr.resume();
     };
@@ -148,7 +151,6 @@ export function spawnShell(options: ShellOptions): ShellHandle {
     // leader exits, /proc is gone, but kill(-pgid) still reaches the group.
     const pgid =
         child.pid !== undefined && processGroup(child.pid) === child.pid ? child.pid : null;
-    let sawExit = false;
 
     const timer =
         options.timeoutMs === undefined
@@ -168,8 +170,8 @@ export function spawnShell(options: ShellOptions): ShellHandle {
         if (finishing) return;
         finishing = true;
         if (timer !== null) clearTimeout(timer);
-        // Reap anything that stayed in the group and kept the pipes open.
-        signalStoredGroup(pgid, 'SIGKILL');
+        // The shell's own exit does not kill the group. `nohup server &` keeps
+        // running. Timeout and kill() still signal the group recorded at spawn.
         stopped = true;
         try {
             child.stdout.destroy();
@@ -188,9 +190,7 @@ export function spawnShell(options: ShellOptions): ShellHandle {
             stdout.append(restOut);
         }
         if (restErr !== '') output.append(restErr);
-        // Resolve before subscriber backpressure. A slow socket must not look like a live process.
         finish(exitCode);
-        void chain.catch(() => undefined);
     };
 
     child.on('error', (error) => {
@@ -201,11 +201,45 @@ export function spawnShell(options: ShellOptions): ShellHandle {
 
     // 'close' waits until every inherited pipe closes. A background job or a
     // setsid daemon can hold them forever, so the RPC finishes on 'exit'.
+    const pullBuffered = (): void => {
+        const take = (stream: Readable, decoder: TextDecoder, recordStdout: boolean): void => {
+            while (stream.readableLength > 0) {
+                const chunk: unknown = stream.read();
+                if (chunk === null) break;
+                enqueue(
+                    decoder,
+                    typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer),
+                    recordStdout,
+                );
+            }
+        };
+        take(child.stdout, outDecoder, true);
+        take(child.stderr, errDecoder, false);
+    };
+
     child.on('exit', (code, signal) => {
         sawExit = true;
         const exitCode = timedOut ? 124 : (code ?? exitFromSignal(signal));
         const grace = setTimeout(() => {
-            complete(exitCode);
+            // Wait out the subscriber, then take bytes already sitting in the
+            // pipe buffer. Do not keep reading a background job that holds it.
+            const settle = (): void => {
+                void chain.then(
+                    () => {
+                        if (finishing) return;
+                        pullBuffered();
+                        if (pending.length > 0 || pumping) {
+                            settle();
+                            return;
+                        }
+                        complete(exitCode);
+                    },
+                    () => {
+                        complete(exitCode);
+                    },
+                );
+            };
+            settle();
         }, DRAIN_GRACE_MS);
         grace.unref();
     });
@@ -213,6 +247,11 @@ export function spawnShell(options: ShellOptions): ShellHandle {
     let killing: Promise<void> | null = null;
     const kill = (): Promise<void> => {
         if (killing !== null) return killing;
+        // The leader may have exited and its pid reused. Do not signal then.
+        if (sawExit) {
+            killing = closed;
+            return killing;
+        }
         signalStoredGroup(pgid, 'SIGKILL');
         const pid = child.pid;
         if (pid === undefined) {
@@ -356,6 +395,10 @@ export function processGroup(pid: number): number | null {
  * True when `pid` or a descendant holds a listening TCP socket on `port`.
  * An unrelated process on that port does not count.
  */
+export function isPortListening(port: number): boolean {
+    return listeningInodes(port).size > 0;
+}
+
 export function listensOnPort(pid: number, port: number): boolean {
     const inodes = listeningInodes(port);
     if (inodes.size === 0) return false;

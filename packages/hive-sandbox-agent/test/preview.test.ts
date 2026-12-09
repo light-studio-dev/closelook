@@ -150,6 +150,166 @@ describe('preview gateway', () => {
         });
     });
 
+    test('streams the first chunk before the upstream finishes and keeps a large body off the heap', async () => {
+        let secondWrittenAt = 0;
+        const streamer = createHttpServer((_req, res) => {
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.write('data: one\n\n');
+            setTimeout(() => {
+                secondWrittenAt = Date.now();
+                res.end('data: two\n\n');
+            }, 300);
+        });
+        await listen(streamer);
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const host = `${SANDBOX_ID}.sbx.localhost`;
+                        const firstAt = await firstChunkAt(agent.port, host);
+                        expect(secondWrittenAt === 0 || firstAt < secondWrittenAt).toBe(true);
+                    },
+                    { previewHost: hostName(), devPort: portOf(streamer) },
+                );
+            });
+        } finally {
+            streamer.close();
+        }
+
+        const big = createHttpServer((_req, res) => {
+            res.writeHead(200, { 'content-type': 'application/octet-stream' });
+            const chunk = Buffer.alloc(64 * 1024, 1);
+            let left = 8 * 1024 * 1024;
+            const write = (): void => {
+                while (left > 0) {
+                    const size = Math.min(chunk.length, left);
+                    const slice = size === chunk.length ? chunk : chunk.subarray(0, size);
+                    left -= size;
+                    if (!res.write(slice)) {
+                        res.once('drain', write);
+                        return;
+                    }
+                }
+                res.end();
+            };
+            write();
+        });
+        await listen(big);
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const host = `${SANDBOX_ID}.sbx.localhost`;
+                        const before = process.memoryUsage().heapUsed;
+                        let peak = before;
+                        const total = await readDiscarded(agent.port, host, () => {
+                            peak = Math.max(peak, process.memoryUsage().heapUsed);
+                        });
+                        expect(total).toBeGreaterThanOrEqual(8 * 1024 * 1024);
+                        // The server, the proxy, and the client share this process, so a few
+                        // megabytes of socket buffers are normal. Holding the whole body is not.
+                        expect(peak - before).toBeLessThan(12 * 1024 * 1024);
+                    },
+                    { previewHost: hostName(), devPort: portOf(big) },
+                );
+            });
+        } finally {
+            big.close();
+        }
+    });
+
+    test('does not gunzip a gzip file that has no Content-Encoding, and names a bad gzip body', async () => {
+        const packed = gzipSync(Buffer.from('plain-archive'));
+        const files = createHttpServer((req, res) => {
+            if (req.url === '/file.tgz') {
+                res.writeHead(200, {
+                    'content-type': 'application/gzip',
+                    'content-length': String(packed.length),
+                });
+                res.end(packed);
+                return;
+            }
+            res.writeHead(200, {
+                'content-type': 'application/octet-stream',
+                'content-encoding': 'gzip',
+                'content-length': '4',
+            });
+            res.end(Buffer.from('nope'));
+        });
+        await listen(files);
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const host = `${SANDBOX_ID}.sbx.localhost`;
+                        const archive = await rawBuffer(
+                            agent.port,
+                            `GET /file.tgz HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
+                        );
+                        expect(archive.status).toBe(200);
+                        expect(archive.body.length).toBe(packed.length);
+                        expect(archive.body.subarray(0, 2).equals(packed.subarray(0, 2))).toBe(
+                            true,
+                        );
+
+                        const bad = await rawRequest(
+                            agent.port,
+                            `GET /bad.gz HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
+                        );
+                        expect(bad.body).not.toBe('dev server is not ready');
+                        if (bad.status === 502) expect(bad.body).toContain('gzip');
+                    },
+                    { previewHost: hostName(), devPort: portOf(files) },
+                );
+            });
+        } finally {
+            files.close();
+        }
+    });
+
+    test('keeps the upstream content-length on HEAD and rejects a duplicate Host', async () => {
+        let sawProxyAuthorization = false;
+        const head = createHttpServer((req, res) => {
+            if (req.headers['proxy-authorization'] !== undefined) sawProxyAuthorization = true;
+            res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '40' });
+            if (req.method === 'HEAD') {
+                res.end();
+                return;
+            }
+            res.end('x'.repeat(40));
+        });
+        await listen(head);
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const host = `${SANDBOX_ID}.sbx.localhost`;
+                        const probed = await rawRequest(
+                            agent.port,
+                            `HEAD / HTTP/1.1\r\nHost: ${host}\r\nProxy-Authorization: Basic c2VjcmV0\r\nConnection: close\r\n\r\n`,
+                        );
+                        expect(sawProxyAuthorization).toBe(false);
+                        expect(probed.status).toBe(200);
+                        expect(probed.head.toLowerCase()).toContain('content-length: 40');
+                        const duplicate = await rawRequest(
+                            agent.port,
+                            `GET / HTTP/1.1\r\nHost: ${host}\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
+                        );
+                        expect(duplicate.status).toBe(400);
+                        expect(duplicate.body).not.toContain('TypeError');
+                    },
+                    { previewHost: hostName(), devPort: portOf(head) },
+                );
+            });
+        } finally {
+            head.close();
+        }
+    });
+
     test('answers 502 until the dev port accepts a connection', async () => {
         const devPort = await closedPort();
         await withWorkspace(async (dir) => {
@@ -245,6 +405,55 @@ function wsEcho(port: number, host: string, requestPath: string, payload: string
     });
 }
 
+function decodeChunked(raw: Buffer): Buffer {
+    const parts: Buffer[] = [];
+    let offset = 0;
+    const text = raw.toString('latin1');
+    while (offset < text.length) {
+        const lineEnd = text.indexOf('\r\n', offset);
+        if (lineEnd === -1) break;
+        const size = Number.parseInt(text.slice(offset, lineEnd), 16);
+        if (!Number.isFinite(size) || size === 0) break;
+        const start = lineEnd + 2;
+        parts.push(Buffer.from(text.slice(start, start + size), 'latin1'));
+        offset = start + size + 2;
+    }
+    return Buffer.concat(parts);
+}
+
+function rawBuffer(port: number, request: string): Promise<{ status: number; body: Buffer }> {
+    return new Promise((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let settled = false;
+        const socket = connectTcp(port, '127.0.0.1', () => {
+            socket.write(request);
+        });
+        const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            socket.destroy();
+            const raw = Buffer.concat(chunks);
+            const marker = raw.indexOf('\r\n\r\n');
+            const head =
+                marker === -1 ? raw.toString('utf8') : raw.subarray(0, marker).toString('utf8');
+            const body = marker === -1 ? Buffer.alloc(0) : raw.subarray(marker + 4);
+            resolve({ status: Number(head.split(' ')[1]), body });
+        };
+        const timer = setTimeout(finish, 2000);
+        socket.on('data', (chunk: Buffer) => {
+            chunks.push(chunk);
+        });
+        socket.on('end', finish);
+        socket.on('error', (error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(error);
+        });
+    });
+}
+
 function rawRequest(
     port: number,
     request: string,
@@ -260,13 +469,18 @@ function rawRequest(
             settled = true;
             clearTimeout(timer);
             socket.destroy();
-            const raw = Buffer.concat(chunks).toString('utf8');
-            const split = raw.split('\r\n\r\n');
-            const head = split[0] ?? '';
+            const raw = Buffer.concat(chunks);
+            const marker = raw.indexOf('\r\n\r\n');
+            const head =
+                marker === -1 ? raw.toString('utf8') : raw.subarray(0, marker).toString('utf8');
+            const rest = marker === -1 ? Buffer.alloc(0) : raw.subarray(marker + 4);
+            const body = /transfer-encoding:\s*chunked/i.test(head)
+                ? decodeChunked(rest).toString('utf8')
+                : rest.toString('utf8');
             resolve({
                 status: Number(head.split(' ')[1]),
                 head,
-                body: split.slice(1).join('\r\n\r\n'),
+                body,
             });
         };
         const timer = setTimeout(finish, 2000);
@@ -278,11 +492,79 @@ function rawRequest(
             const head = raw.subarray(0, marker).toString('utf8');
             const match = /content-length:\s*(\d+)/i.exec(head);
             if (match?.[1] !== undefined && raw.length >= marker + 4 + Number(match[1])) finish();
+            if (
+                /transfer-encoding:\s*chunked/i.test(head) &&
+                raw.subarray(marker + 4).includes('\r\n0\r\n')
+            ) {
+                finish();
+            }
         });
         socket.on('end', finish);
         socket.on('error', (error) => {
             if (settled) return;
             settled = true;
+            clearTimeout(timer);
+            reject(error);
+        });
+    });
+}
+
+function firstChunkAt(port: number, host: string): Promise<number> {
+    return new Promise((resolve, reject) => {
+        const socket = connectTcp(port, '127.0.0.1', () => {
+            socket.write(`GET /events HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+        });
+        let buf = '';
+        const timer = setTimeout(() => {
+            socket.destroy();
+            reject(new Error('no streamed chunk'));
+        }, 2000);
+        socket.on('data', (chunk: Buffer) => {
+            buf += chunk.toString('utf8');
+            if (buf.includes('data: one')) {
+                clearTimeout(timer);
+                socket.destroy();
+                resolve(Date.now());
+            }
+        });
+        socket.on('error', (error) => {
+            clearTimeout(timer);
+            reject(error);
+        });
+    });
+}
+
+function readDiscarded(port: number, host: string, onChunk: () => void): Promise<number> {
+    return new Promise((resolve, reject) => {
+        const socket = connectTcp(port, '127.0.0.1', () => {
+            socket.write(`GET /big HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+        });
+        let total = 0;
+        let pending = Buffer.alloc(0);
+        let headerDone = false;
+        const timer = setTimeout(() => {
+            socket.destroy();
+            reject(new Error(`short read ${String(total)}`));
+        }, 15000);
+        socket.on('data', (chunk: Buffer) => {
+            onChunk();
+            if (!headerDone) {
+                pending = Buffer.concat([pending, chunk]);
+                const marker = pending.indexOf('\r\n\r\n');
+                if (marker === -1) return;
+                headerDone = true;
+                total += pending.length - (marker + 4);
+                pending = Buffer.alloc(0);
+            } else {
+                total += chunk.length;
+            }
+            if (total >= 8 * 1024 * 1024) {
+                clearTimeout(timer);
+                socket.destroy();
+                resolve(total);
+            }
+        });
+        socket.on('error', (error) => {
             clearTimeout(timer);
             reject(error);
         });

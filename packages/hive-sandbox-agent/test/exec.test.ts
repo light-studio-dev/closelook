@@ -168,7 +168,9 @@ describe('commands', () => {
                 expect(output).toContain('done');
                 const child = Number(output.trim().split('\n')[0]);
                 expect(child).toBeGreaterThan(1);
-                expect(inspectPid(child).alive).toBe(false);
+                // A normal shell exit does not kill the group, so the sleeper is still there.
+                expect(inspectPid(child).alive).toBe(true);
+                process.kill(child, 'SIGKILL');
 
                 const daemon = await client.call(
                     'exec.run',
@@ -200,6 +202,33 @@ describe('commands', () => {
             });
         });
     }, 12_000);
+
+    test('keeps finished output for open and restart, and evicts finished rows at the cap', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const client = await connect(agent.port, token);
+                const spawned = await client.call('exec.spawn', { command: "printf 'kept\\n'" });
+                const processId = asRecord(spawned.result).processId;
+                await waitFor(async () => {
+                    const opened = await client.call('exec.open', { processId });
+                    return String(asRecord(opened.result).output).includes('kept');
+                }, 'finished output');
+                const restarted = await client.call('exec.restart', { processId });
+                expect(restarted.result).toEqual({ ok: true });
+                await client.call('exec.kill', { processId });
+
+                for (let index = 0; index < 32; index += 1) {
+                    const extra = await client.call('exec.spawn', { command: 'true' });
+                    expect(extra.error).toBeUndefined();
+                }
+                await waitFor(async () => {
+                    const extra = await client.call('exec.spawn', { command: 'true' });
+                    return extra.error === undefined;
+                }, 'a free process slot');
+                client.close();
+            });
+        });
+    });
 
     test('drops finished background processes so the table does not fill', async () => {
         await withWorkspace(async (dir) => {

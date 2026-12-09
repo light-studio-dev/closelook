@@ -9,7 +9,7 @@ import type { Workspace } from './paths';
 import type { PtyMaster } from './pty-fd';
 import { AgentError } from './errors';
 import { OutputBuffer } from './output-buffer';
-import { killProcessTree } from './proc';
+import { delay, killProcessTree } from './proc';
 import { openPty } from './pty-fd';
 import { scrubEnv } from './scrub';
 import { publishChunks, Subscribers } from './subscribers';
@@ -114,9 +114,9 @@ export class PtyHub {
         child.on('exit', (code, signal) => {
             session.alive = false;
             resolveExited();
-            this.tick(session);
+            clearInterval(session.timer);
             const exitCode = code ?? exitSignal(signal);
-            this.release(session, exitCode);
+            void this.finishSession(session, exitCode);
         });
         this.sessions.set(id, session);
         return { id, name: 'terminal' };
@@ -224,6 +224,42 @@ export class PtyHub {
             session.child.kill('SIGKILL');
         }
         this.release(session, null);
+    }
+
+    /**
+     * Read whatever the shell wrote before it exited, publish it, then notify
+     * `pty.exit`. Closing the master first drops that tail.
+     */
+    private async finishSession(session: Session, exitCode: number): Promise<void> {
+        const deadline = Date.now() + 200;
+        let quiet = 0;
+        while (!session.released && Date.now() < deadline) {
+            while (session.busy) await delay(5);
+            const bytes = session.master.read();
+            if (bytes === null) break;
+            if (bytes.length === 0) {
+                quiet += 1;
+                if (quiet >= 3) break;
+                await delay(10);
+                continue;
+            }
+            quiet = 0;
+            const text = session.decoder.decode(bytes, { stream: true });
+            if (text === '') continue;
+            session.buffer.append(text);
+            session.busy = true;
+            try {
+                await publishChunks(session.subs, text);
+            } finally {
+                session.busy = false;
+            }
+        }
+        const tail = session.decoder.decode();
+        if (tail !== '') {
+            session.buffer.append(tail);
+            await publishChunks(session.subs, tail);
+        }
+        this.release(session, exitCode);
     }
 
     /** Drop the session so a dead shell does not hold a terminal slot. */

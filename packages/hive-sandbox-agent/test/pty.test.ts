@@ -55,6 +55,42 @@ describe('terminal', () => {
         }
     }, 15_000);
 
+    test('delivers the last shell line before pty.exit', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const client = await connect(agent.port, token);
+                const created = await client.call('pty.create', {});
+                const id = asRecord(created.result).id;
+                await client.call('pty.open', { id });
+                await client.call('pty.write', { id, data: 'echo last-words; exit 7\n' });
+                const start = Date.now();
+                let outputAt = -1;
+                let exitAt = -1;
+                while (Date.now() - start < 5000 && (outputAt < 0 || exitAt < 0)) {
+                    outputAt = client.events.findIndex(
+                        (event) =>
+                            event.method === 'pty.output' &&
+                            event.params.id === id &&
+                            String(event.params.data).includes('last-words'),
+                    );
+                    exitAt = client.events.findIndex(
+                        (event) => event.method === 'pty.exit' && event.params.id === id,
+                    );
+                    if (outputAt < 0 || exitAt < 0) {
+                        await new Promise((resolve) => {
+                            setTimeout(resolve, 20);
+                        });
+                    }
+                }
+                expect(outputAt).toBeGreaterThanOrEqual(0);
+                expect(exitAt).toBeGreaterThan(outputAt);
+                const exit = client.events[exitAt];
+                expect(exit?.params.exitCode).toBe(7);
+                client.close();
+            });
+        });
+    }, 15_000);
+
     test('notifies when the shell exits and frees the terminal slot', async () => {
         await withWorkspace(async (dir) => {
             await withAgent(dir, async (agent, token) => {

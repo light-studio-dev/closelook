@@ -17,6 +17,8 @@ interface Background {
     cwd: string;
     handle: ShellHandle;
     subs: Subscribers;
+    finished: boolean;
+    finishedAt: number;
 }
 
 export class ExecHub {
@@ -59,9 +61,7 @@ export class ExecHub {
         socketId: string,
         notify: (processId: string, data: string) => Promise<void>,
     ): Promise<ExecProcessResult> {
-        if (this.background.size >= MAX_PROCESSES) {
-            throw new AgentError('conflict', 'Too many background processes');
-        }
+        this.makeRoom();
         const directory = await this.directory(cwd);
         this.seq += 1;
         const id = `proc-${String(this.seq)}`;
@@ -73,6 +73,8 @@ export class ExecHub {
             cwd: directory,
             subs,
             handle: this.launch(command, directory, subs),
+            finished: false,
+            finishedAt: 0,
         };
         if (name !== undefined) proc.name = name;
         this.background.set(id, proc);
@@ -91,8 +93,13 @@ export class ExecHub {
 
     async restart(processId: string): Promise<{ ok: true }> {
         const proc = this.must(processId);
+        if (proc.finished && this.runningCount() >= MAX_PROCESSES) {
+            throw new AgentError('conflict', 'Too many background processes');
+        }
         const previous = proc.handle;
-        // Swap first so the old exit does not drop the table row.
+        // Swap first so the old exit does not mark this row finished again.
+        proc.finished = false;
+        proc.finishedAt = 0;
         proc.handle = this.launch(proc.command, proc.cwd, proc.subs);
         await previous.kill();
         return { ok: true };
@@ -131,12 +138,48 @@ export class ExecHub {
         this.live.add(handle);
         void handle.exited.then(() => {
             this.live.delete(handle);
-            // Defer the table removal until after restart has swapped in the new handle.
-            for (const [id, proc] of this.background) {
-                if (proc.handle === handle) this.background.delete(id);
+            for (const proc of this.background.values()) {
+                if (proc.handle !== handle) continue;
+                proc.finished = true;
+                proc.finishedAt = Date.now();
             }
         });
         return handle;
+    }
+
+    /**
+     * Running processes count against the cap. Finished rows stay so `exec.open`
+     * and `exec.restart` still see them, and are dropped oldest-first only when
+     * a new spawn would otherwise exceed the cap.
+     */
+    private runningCount(): number {
+        let running = 0;
+        for (const proc of this.background.values()) {
+            if (!proc.finished) running += 1;
+        }
+        return running;
+    }
+
+    private makeRoom(): void {
+        if (this.runningCount() >= MAX_PROCESSES) {
+            throw new AgentError('conflict', 'Too many background processes');
+        }
+        while (this.background.size >= MAX_PROCESSES) {
+            const oldest = this.oldestFinished();
+            if (oldest === undefined) {
+                throw new AgentError('conflict', 'Too many background processes');
+            }
+            this.background.delete(oldest.id);
+        }
+    }
+
+    private oldestFinished(): Background | undefined {
+        let oldest: Background | undefined;
+        for (const proc of this.background.values()) {
+            if (!proc.finished) continue;
+            if (oldest === undefined || proc.finishedAt < oldest.finishedAt) oldest = proc;
+        }
+        return oldest;
     }
 
     private must(processId: string): Background {

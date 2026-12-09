@@ -170,17 +170,28 @@ describe('dev task', () => {
                 return new Response('outsider');
             },
         });
+        const lines: string[] = [];
+        const previous = console.error;
+        console.error = (...args: unknown[]) => {
+            lines.push(args.map((item) => String(item)).join(' '));
+            previous(...args);
+        };
         try {
             await withWorkspace(async (dir) => {
                 await withAgent(
                     dir,
                     async (agent, token) => {
                         const client = await connect(agent.port, token);
-                        await pause(500);
+                        await pause(1200);
                         const state = asRecord(
                             (await client.call('task.get', { id: 'dev' })).result,
                         ).state;
                         expect(state).toBe('starting');
+                        if (
+                            !lines.some((line) => line.includes(`port ${String(devPort)} is busy`))
+                        ) {
+                            throw new Error(JSON.stringify(lines));
+                        }
                         await client.call('task.stop', { id: 'dev' });
                         client.close();
                     },
@@ -193,6 +204,7 @@ describe('dev task', () => {
                 );
             });
         } finally {
+            console.error = previous;
             void outsider.stop(true);
         }
     });

@@ -107,6 +107,8 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
             }
             let allowed = false;
             try {
+                const presented = requestHostname(req);
+                if (presented.includes(',')) return text('Bad Request', 400);
                 allowed = hostAllowed(req, config.previewHost);
             } catch {
                 return text('Bad Request', 400);
