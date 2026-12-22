@@ -98,6 +98,9 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
     const server = Bun.serve<SocketData>({
         port: config.port,
         hostname: config.listenHost,
+        // Off. By default a request is dropped after 10 s without a byte, and
+        // the first compile of a page can take longer than that.
+        idleTimeout: 0,
         fetch: (req, bunServer) => {
             let url: URL;
             try {

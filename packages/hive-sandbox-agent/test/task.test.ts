@@ -58,7 +58,9 @@ describe('dev task', () => {
                             (await client.call('task.open', { id: 'dev' })).result,
                         );
                         expect(opened.output).toContain('SETUP_OK');
-                        expect(opened.output).toContain('POLL:true');
+                        // Watchpack takes a number as the interval in ms. For
+                        // `true` it looks only every five seconds.
+                        expect(opened.output).toContain('POLL:50\n');
                         expect(opened.output).toContain('SECRET:');
                         expect(String(opened.output)).not.toContain(SECRET);
 

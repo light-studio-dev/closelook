@@ -60,10 +60,11 @@ LABEL org.opencontainers.image.title="hive-sandbox-base" \
 # Bind mounts from Windows do not deliver inotify. Polling matches the
 # contract default SANDBOX_WATCH_POLLING=true. The agent also sets these
 # on the dev process; having them in the image makes a manual `bun run dev` work.
+# WATCHPACK_POLLING is the interval in ms. `true` would mean five seconds.
 ENV SANDBOX_WORKSPACE_DIR=/workspace \
     HOME=/home/sandbox \
     BUN_INSTALL_CACHE_DIR=/home/sandbox/.bun/install/cache \
-    WATCHPACK_POLLING=true \
+    WATCHPACK_POLLING=1000 \
     CHOKIDAR_USEPOLLING=true \
     NEXT_TELEMETRY_DISABLED=1
 
