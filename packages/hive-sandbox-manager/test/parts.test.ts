@@ -42,7 +42,7 @@ describe('settings', () => {
             diskMb: 3072,
             idleTimeoutSeconds: 900,
             image: 'hive-sandbox-base',
-            network: 'hive-sandbox',
+            network: 'hive-sandbox-net',
             stateDir: '/state',
             agentEnv: {},
         });
@@ -116,7 +116,7 @@ describe('Docker client', () => {
                             State: { Running: true, ExitCode: 0 },
                             Config: { Labels: { a: 'b' } },
                             NetworkSettings: {
-                                Networks: { 'hive-sandbox': { IPAddress: '172.22.0.4' } },
+                                Networks: { 'hive-sandbox-net': { IPAddress: '172.22.0.4' } },
                             },
                             SizeRw: 7,
                         });

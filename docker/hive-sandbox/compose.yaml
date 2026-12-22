@@ -1,0 +1,51 @@
+# The manager of hive-sandbox on this computer. `bun sandbox:up` checks the settings and
+# the ports and then starts this file. The manager makes the sandbox containers itself.
+name: hive-sandbox
+
+services:
+    manager:
+        container_name: hive-sandbox-manager
+        image: hive-sandbox-manager
+        build: ../hive-sandbox-manager
+        restart: unless-stopped
+        networks: [sandboxes]
+        ports:
+            - '${SANDBOX_MANAGER_HOST:-127.0.0.1}:${SANDBOX_MANAGER_PORT:-13600}:${SANDBOX_MANAGER_PORT:-13600}'
+        volumes:
+            - /var/run/docker.sock:/var/run/docker.sock
+            - state:/state
+            # Only to notice that the folder is missing.
+            - type: bind
+              source: ${SANDBOX_PROJECT_DIR}
+              target: /project
+              read_only: true
+        environment:
+            SANDBOX_PROJECT_MOUNT: /project
+            SANDBOX_MANAGER_INTERNAL_URL: http://hive-sandbox-manager:${SANDBOX_MANAGER_PORT:-13600}
+            # Without a value a setting has the default from docs/hive-sandbox/spec.md, section 4.
+            SANDBOX_SERVICE_KEY:
+            SANDBOX_PROJECT_DIR:
+            SANDBOX_MANAGER_PORT:
+            SANDBOX_GATEWAY_PORT:
+            SANDBOX_PREVIEW_BASE_URL:
+            SANDBOX_IDLE_TIMEOUT_SECONDS:
+            SANDBOX_ACTIVITY_INTERVAL_SECONDS:
+            SANDBOX_SESSION_TTL_SECONDS:
+            SANDBOX_SESSION_CLOCK_SKEW_SECONDS:
+            SANDBOX_DEV_COMMAND:
+            SANDBOX_DEV_PORT:
+            SANDBOX_SETUP_COMMAND:
+            SANDBOX_SETUP_TIMEOUT_SECONDS:
+            SANDBOX_WATCH_POLLING:
+            SANDBOX_WATCH_POLL_MS:
+            SANDBOX_CPUS:
+            SANDBOX_MEMORY_MB:
+            SANDBOX_DISK_MB:
+
+networks:
+    sandboxes:
+        name: hive-sandbox-net
+
+volumes:
+    state:
+        name: hive-sandbox-state
