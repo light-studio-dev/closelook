@@ -38,8 +38,8 @@ export interface SandboxManagerOptions {
     docker: Docker;
     store: StateStore;
     now?: () => Date;
-    /** Where the gateway of a sandbox answers. By default its container name on the shared network. */
-    agentOrigin?: (id: string) => string;
+    /** The gateway of a sandbox, by the address of its container. */
+    agentOrigin?: (address: string) => string;
     startTimeoutMs?: number;
     log?: (message: string) => void;
 }
@@ -58,7 +58,7 @@ export class SandboxManager {
     private readonly docker: Docker;
     private readonly store: StateStore;
     private readonly now: () => Date;
-    private readonly agentOrigin: (id: string) => string;
+    private readonly agentOrigin: (address: string) => string;
     private readonly startTimeoutMs: number;
     private readonly log: (message: string) => void;
     private readonly startedAt: number;
@@ -75,7 +75,7 @@ export class SandboxManager {
         this.startedAt = this.now().getTime();
         this.agentOrigin =
             options.agentOrigin ??
-            ((id) => `http://${this.name(id)}:${String(this.config.gatewayPort)}`);
+            ((address) => `http://${address}:${String(this.config.gatewayPort)}`);
         this.startTimeoutMs = options.startTimeoutMs ?? START_TIMEOUT_MS;
         this.log =
             options.log ??
@@ -114,9 +114,11 @@ export class SandboxManager {
                 throw startFailure(error);
             }
             this.log(`created ${id}`);
+            const container = await this.docker.inspect(this.name(id));
+            const dev = await this.agentStatus(record, container);
             return {
                 id,
-                status: (await this.agentStatus(record)) === null ? 'starting' : 'running',
+                status: dev === null ? 'starting' : 'running',
                 ...(title === undefined ? {} : { title }),
                 ...(templateId === undefined ? {} : { templateId }),
                 hostPath,
@@ -418,9 +420,9 @@ export class SandboxManager {
     private async waitForAgent(id: string): Promise<SandboxDevState> {
         const deadline = Date.now() + this.startTimeoutMs;
         for (;;) {
-            const dev = await this.agentStatus(this.record(id));
-            if (dev !== null) return dev;
             const container = await this.docker.inspect(this.name(id));
+            const dev = await this.agentStatus(this.record(id), container);
+            if (dev !== null) return dev;
             if (!container?.running) {
                 throw unavailable(
                     REASON.startFailed,
@@ -437,11 +439,19 @@ export class SandboxManager {
         }
     }
 
-    /** A plain request, not a socket, so that it does not count as somebody working. */
-    private async agentStatus(record: SandboxRecord): Promise<SandboxDevState | null> {
+    /**
+     * A plain request, not a socket, so that it does not count as somebody working.
+     * By address, because Bun remembers for 30 s where a container name pointed before.
+     */
+    private async agentStatus(
+        record: SandboxRecord,
+        container: ContainerInfo | null,
+    ): Promise<SandboxDevState | null> {
+        if (!container?.running || container.address === null) return null;
         const { previewUrl, token } = this.session(record);
         try {
-            const response = await fetch(`${this.agentOrigin(record.id)}${DEFAULTS.agentPath}`, {
+            const url = `${this.agentOrigin(container.address)}${DEFAULTS.agentPath}`;
+            const response = await fetch(url, {
                 headers: {
                     host: previewHostname(previewUrl),
                     authorization: `Bearer ${token}`,
@@ -481,7 +491,7 @@ export class SandboxManager {
         const { config } = this;
         const size = options.size === true && !record.diskLimitEnforced;
         const container = await this.docker.inspect(this.name(record.id), { size });
-        const dev = container?.running ? await this.agentStatus(record) : null;
+        const dev = await this.agentStatus(record, container);
         let status: SandboxState['status'];
         if (container?.running) status = dev === null ? 'starting' : 'running';
         else status = this.failed.has(record.id) ? 'error' : 'sleeping';

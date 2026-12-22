@@ -16,6 +16,8 @@ export const SERVICE_KEY = 'test-service-key-0123';
 export const PROJECT_DIR = 'C:\\DITT\\demo, new';
 
 interface FakeContainer {
+    /** Another one after every start. */
+    address: string;
     spec: ContainerSpec;
     imageId: string;
     running: boolean;
@@ -49,6 +51,7 @@ export class FakeDocker implements Docker {
             exitCode: container.running ? 0 : 1,
             imageId: container.imageId,
             labels: container.spec.Labels,
+            address: container.running ? container.address : null,
             ...(options.size ? { writtenBytes: 5_000_000 } : {}),
         });
     }
@@ -61,7 +64,12 @@ export class FakeDocker implements Docker {
             throw new DockerError(500, '--storage-opt is supported only for overlay over xfs');
         }
         if (this.containers.has(name)) throw new DockerError(409, `name ${name} is in use`);
-        this.containers.set(name, { spec, imageId: this.image ?? '', running: false });
+        this.containers.set(name, {
+            spec,
+            address: '',
+            imageId: this.image ?? '',
+            running: false,
+        });
     }
 
     async start(name: string): Promise<void> {
@@ -76,6 +84,7 @@ export class FakeDocker implements Docker {
             );
         }
         container.running = !this.crash;
+        container.address = `172.22.0.${String(this.calls.length)}`;
         await this.onStart(name);
     }
 
@@ -110,6 +119,8 @@ export interface Bench {
     stateDir: string;
     /** What the agent in every running container answers. */
     dev: { state: DevTaskState };
+    /** The addresses at which the manager asked an agent. */
+    asked: string[];
     /** Moves the clock of the manager. */
     advance: (seconds: number) => void;
     /** A second manager on the same state, as after a restart. */
@@ -125,6 +136,7 @@ export async function withManager(
     const dev: { state: DevTaskState } = { state: 'starting' };
     let shift = 0;
     const now = () => new Date(Date.now() + shift);
+    const asked: string[] = [];
 
     // One agent for all containers. Like the real one it checks host and token.
     const agent = Bun.serve({
@@ -159,7 +171,10 @@ export async function withManager(
             docker,
             store: await StateStore.open(stateDir),
             now,
-            agentOrigin: () => agent.url.origin,
+            agentOrigin: (address) => {
+                asked.push(address);
+                return agent.url.origin;
+            },
             startTimeoutMs: 1000,
             log: () => undefined,
         });
@@ -174,6 +189,7 @@ export async function withManager(
             config,
             stateDir,
             dev,
+            asked,
             advance: (seconds) => {
                 shift += seconds * 1000;
             },

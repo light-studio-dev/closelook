@@ -115,6 +115,9 @@ describe('Docker client', () => {
                             Image: 'sha256:one',
                             State: { Running: true, ExitCode: 0 },
                             Config: { Labels: { a: 'b' } },
+                            NetworkSettings: {
+                                Networks: { 'hive-sandbox': { IPAddress: '172.22.0.4' } },
+                            },
                             SizeRw: 7,
                         });
                     }
@@ -137,6 +140,7 @@ describe('Docker client', () => {
                     exitCode: 0,
                     imageId: 'sha256:one',
                     labels: { a: 'b' },
+                    address: '172.22.0.4',
                     writtenBytes: 7,
                 });
                 expect(seen.at(-1)).toBe('GET /containers/one/json?size=true');

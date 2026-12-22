@@ -187,6 +187,9 @@ try {
     );
     check('sleeps after the time without connections', true, `${String(sleepMs)} ms`);
 
+    // It takes the address that the sandbox had, so the sandbox comes back with another one.
+    const neighbour = `${PREFIX}neighbour`;
+    await $`docker run -d --name ${neighbour} --network ${NETWORK} --entrypoint sleep hive-sandbox-base 600`.quiet();
     const wakeStart = Date.now();
     await call('POST', `/sandboxes/${first.id}/start`, {});
     const wakeMs = Date.now() - wakeStart;

@@ -24,6 +24,8 @@ export interface ContainerInfo {
     exitCode: number;
     imageId: string;
     labels: Record<string, string>;
+    /** In the network of the sandboxes. Null while the container does not run. */
+    address: string | null;
     /** Written outside the mounts. Only when asked for, because Docker has to count it. */
     writtenBytes?: number;
 }
@@ -61,6 +63,7 @@ interface InspectAnswer {
     Image: string;
     State: { Running: boolean; ExitCode: number };
     Config: { Labels: Record<string, string> | null };
+    NetworkSettings: { Networks: Record<string, { IPAddress: string }> };
     SizeRw?: number;
 }
 
@@ -85,11 +88,13 @@ export class DockerClient implements Docker {
         const response = await this.request('GET', `/containers/${name}/json${query}`, [404]);
         if (response.status === 404) return null;
         const answer = (await response.json()) as InspectAnswer;
+        const networks = Object.values(answer.NetworkSettings.Networks);
         return {
             running: answer.State.Running,
             exitCode: answer.State.ExitCode,
             imageId: answer.Image,
             labels: answer.Config.Labels ?? {},
+            address: networks.find((network) => network.IPAddress !== '')?.IPAddress ?? null,
             ...(answer.SizeRw === undefined ? {} : { writtenBytes: answer.SizeRw }),
         };
     }

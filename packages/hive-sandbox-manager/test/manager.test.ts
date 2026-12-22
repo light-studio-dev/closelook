@@ -182,6 +182,19 @@ describe('start', () => {
         });
     });
 
+    test('asks the agent at the address that the container has now', async () => {
+        await withManager(async ({ manager, docker, asked }) => {
+            const { id } = await manager.create({});
+            const before = docker.containers.get(name(id))?.address ?? '';
+            await manager.sleep(id);
+            asked.length = 0;
+            await manager.start(id);
+            const address = docker.containers.get(name(id))?.address ?? '';
+            expect(address).not.toBe(before);
+            expect(new Set(asked)).toEqual(new Set([address]));
+        });
+    });
+
     test('puts the other sandbox to sleep, also when both are started at once', async () => {
         await withManager(async ({ manager, docker }) => {
             const first = await manager.create({});
