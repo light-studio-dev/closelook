@@ -83,7 +83,7 @@ describe('preview gateway', () => {
                         const host = `${SANDBOX_ID}.sbx.localhost`;
                         const page = await rawRequest(
                             agent.port,
-                            `GET /gzip HTTP/1.1\r\nHost: ${host}\r\nAccept-Encoding: gzip\r\nAuthorization: Bearer editor-token\r\nConnection: close\r\n\r\n`,
+                            `GET /gzip HTTP/1.1\r\nHost: ${host}\r\nAccept-Encoding: gzip\r\nAuthorization: Bearer hs1.payload.signature\r\nConnection: close\r\n\r\n`,
                         );
                         expect(page.status).toBe(200);
                         expect(page.body).toBe(plain);
@@ -268,6 +268,78 @@ describe('preview gateway', () => {
             });
         } finally {
             files.close();
+        }
+    });
+
+    test('passes the Authorization header of the site on', async () => {
+        const dev = createHttpServer((req, res) => {
+            res.end(`got ${req.headers.authorization ?? 'nothing'}`);
+        });
+        await listen(dev);
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const reply = await fetch(`http://127.0.0.1:${String(agent.port)}/api`, {
+                            headers: { host: hostName(), authorization: 'Bearer site-token' },
+                        });
+                        expect(await reply.text()).toBe('got Bearer site-token');
+                    },
+                    { previewHost: hostName(), devPort: portOf(dev) },
+                );
+            });
+        } finally {
+            dev.close();
+        }
+    });
+
+    test('passes on a refresh message larger than the queue limit', async () => {
+        const update = 'x'.repeat(3 * 1024 * 1024);
+        const upstream = Bun.serve({
+            hostname: '127.0.0.1',
+            port: 0,
+            fetch(req, server) {
+                return server.upgrade(req) ? undefined : new Response('no');
+            },
+            websocket: {
+                message(ws) {
+                    ws.send(update);
+                },
+            },
+        });
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const Socket = WebSocket as unknown as new (
+                            url: string,
+                            options: Bun.WebSocketOptions,
+                        ) => WebSocket;
+                        const socket = new Socket(
+                            `ws://127.0.0.1:${String(agent.port)}/_next/webpack-hmr`,
+                            { headers: { Host: hostName() } },
+                        );
+                        const received = await new Promise<string>((resolve) => {
+                            socket.addEventListener('open', () => {
+                                socket.send('change');
+                            });
+                            socket.addEventListener('message', (event) => {
+                                resolve(`${String(String(event.data).length)} characters`);
+                            });
+                            socket.addEventListener('close', (event) => {
+                                resolve(`closed ${String(event.code)}`);
+                            });
+                        });
+                        expect(received).toBe(`${String(update.length)} characters`);
+                        socket.close();
+                    },
+                    { previewHost: hostName(), devPort: upstream.port ?? 0 },
+                );
+            });
+        } finally {
+            void upstream.stop(true);
         }
     });
 
