@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { connect as connectTcp } from 'node:net';
 import path from 'node:path';
 import { describe, expect, test } from 'bun:test';
@@ -210,6 +210,66 @@ describe('agent protocol', () => {
 
                 client.close();
             });
+        });
+    });
+
+    test('saves every file when many writes arrive at once', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const client = await AgentClient.connect(
+                    `ws://127.0.0.1:${String(agent.port)}/_agent?token=${token}`,
+                );
+                // The editor does this when it opens a project.
+                const names = Array.from(
+                    { length: 300 },
+                    (_, index) => `page-${String(index)}.tsx`,
+                );
+                const replies = await Promise.all(
+                    names.map((name) =>
+                        client.call(
+                            'fs.write',
+                            { path: name, type: 'text', content: name },
+                            20_000,
+                        ),
+                    ),
+                );
+                expect(replies.filter((reply) => reply.error !== undefined).length).toBe(0);
+                expect((await readdir(dir)).sort()).toEqual([...names].sort());
+                client.close();
+            });
+        });
+    }, 30_000);
+
+    test('refuses a request only while too much data is waiting', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(
+                dir,
+                async (agent, token) => {
+                    const client = await AgentClient.connect(
+                        `ws://127.0.0.1:${String(agent.port)}/_agent?token=${token}`,
+                    );
+                    const write = (name: string) =>
+                        client.call('fs.write', {
+                            path: name,
+                            type: 'text',
+                            content: 'x'.repeat(40_000),
+                        });
+                    // Keeps the writes below waiting. Three of them fit into the
+                    // room for two messages of the largest size, four do not.
+                    const busy = client.call('exec.run', { command: 'sleep 0.5' });
+                    const replies = await Promise.all(['a', 'b', 'c', 'd'].map(write));
+                    await busy;
+                    expect(replies.map((reply) => reply.error?.message)).toEqual([
+                        undefined,
+                        undefined,
+                        undefined,
+                        'Too many queued requests',
+                    ]);
+                    expect((await write('d')).result).toEqual({ ok: true });
+                    client.close();
+                },
+                { maxMessageBytes: 64 * 1024 },
+            );
         });
     });
 
