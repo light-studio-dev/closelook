@@ -30,6 +30,7 @@ export const MANAGER_ERROR_REASON = {
     hostPathNotAllowed: 'host_path_not_allowed',
     sandboxNotFound: 'sandbox_not_found',
     dockerUnavailable: 'docker_unavailable',
+    startFailed: 'start_failed',
     notImplemented: 'not_implemented',
     activitySignature: 'activity_signature',
     activitySkew: 'activity_skew',

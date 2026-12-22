@@ -31,6 +31,11 @@ export interface SandboxLimits {
     diskMb: number;
     /** False when the Docker daemon rejected the disk limit. See design question R1. */
     diskLimitEnforced: boolean;
+    /**
+     * What the sandbox has written outside the project folder. Only in
+     * `GET /v1/sandboxes/:id`, and only while `diskLimitEnforced` is false.
+     */
+    diskUsedMb?: number;
 }
 
 export interface SandboxDevState {
@@ -38,6 +43,11 @@ export interface SandboxDevState {
     state: DevTaskState;
     /** Port inside the container. Not published on the host. */
     port: number;
+}
+
+/** Answer of the agent to `GET /_agent` with a session token and no WebSocket upgrade. */
+export interface AgentStatusResponse {
+    dev: SandboxDevState;
 }
 
 export interface SandboxState {

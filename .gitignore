@@ -50,3 +50,4 @@ mise.toml
 
 # Built by docker/hive-sandbox/run.sh before the image build. Not source.
 docker/hive-sandbox/agent.js
+docker/hive-sandbox-manager/manager.js

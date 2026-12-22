@@ -5,8 +5,47 @@ import { createServer } from 'node:http';
 import { ACTIVITY_SIGNATURE_HEADER } from '@onlook/hive-sandbox-contract';
 
 import { ActivityReporter, activitySignature } from '../src/activity';
+import { sessionToken, withAgent, withWorkspace } from './helpers';
 
 describe('activity reports', () => {
+    test('a state request with the token is answered and does not count as a connection', async () => {
+        const reports: unknown[] = [];
+        const manager = Bun.serve({
+            hostname: '127.0.0.1',
+            port: 0,
+            async fetch(req) {
+                reports.push(
+                    ((await req.json()) as { activeConnections: unknown }).activeConnections,
+                );
+                return Response.json({});
+            },
+        });
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent, token) => {
+                        const ask = (value: string) =>
+                            fetch(`http://127.0.0.1:${String(agent.port)}/_agent`, {
+                                headers: { authorization: `Bearer ${value}` },
+                            });
+                        const answer = await ask(token);
+                        expect(answer.status).toBe(200);
+                        expect(await answer.json()).toEqual({
+                            dev: { taskId: 'dev', state: 'idle', port: 3999 },
+                        });
+                        expect((await ask(sessionToken({}, 'other-secret'))).status).toBe(426);
+                        await Bun.sleep(100);
+                        expect(reports).toEqual([0]);
+                    },
+                    { managerInternalUrl: manager.url.origin, devPort: 3999 },
+                );
+            });
+        } finally {
+            await manager.stop(true);
+        }
+    });
+
     test('repeats the report of no connections until the manager accepts it', async () => {
         const seen: number[] = [];
         let refuse = 2;
