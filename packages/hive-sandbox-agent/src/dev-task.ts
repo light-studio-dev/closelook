@@ -203,7 +203,9 @@ export class DevTask {
             PORT: String(this.config.devPort),
         };
         if (this.config.watchPolling) {
-            extra.WATCHPACK_POLLING = 'true';
+            // Watchpack takes a number as the interval in ms. For `true` it
+            // looks only every five seconds.
+            extra.WATCHPACK_POLLING = String(this.config.watchPollMs);
             extra.CHOKIDAR_USEPOLLING = 'true';
         }
         return scrubEnv(process.env, extra);

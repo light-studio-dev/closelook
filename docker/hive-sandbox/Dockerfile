@@ -60,10 +60,11 @@ LABEL org.opencontainers.image.title="hive-sandbox-base" \
 # Bind mounts from Windows do not deliver inotify. Polling matches the
 # contract default SANDBOX_WATCH_POLLING=true. The agent also sets these
 # on the dev process; having them in the image makes a manual `bun run dev` work.
+# WATCHPACK_POLLING is the interval in ms. `true` would mean five seconds.
 ENV SANDBOX_WORKSPACE_DIR=/workspace \
     HOME=/home/sandbox \
     BUN_INSTALL_CACHE_DIR=/home/sandbox/.bun/install/cache \
-    WATCHPACK_POLLING=true \
+    WATCHPACK_POLLING=1000 \
     CHOKIDAR_USEPOLLING=true \
     NEXT_TELEMETRY_DISABLED=1
 
@@ -113,7 +114,10 @@ RUN set -eu; \
 
 COPY entrypoint.sh /usr/local/bin/hive-sandbox-entrypoint
 COPY agent.js /opt/hive-sandbox/agent/agent.js
-RUN chmod 755 /usr/local/bin/hive-sandbox-entrypoint \
+# A Windows checkout can hand over CRLF line endings, and Linux then looks for an
+# interpreter called "/bin/sh\r".
+RUN sed -i 's/\r$//' /usr/local/bin/hive-sandbox-entrypoint \
+ && chmod 755 /usr/local/bin/hive-sandbox-entrypoint \
  && chown sandbox:sandbox /opt/hive-sandbox/agent/agent.js \
  && chmod 644 /opt/hive-sandbox/agent/agent.js
 
@@ -122,8 +126,10 @@ WORKDIR /workspace
 
 # Windows bind mounts often show a different owner than uid 1000.
 # Git refuses to touch such a repository unless the directory is marked safe.
+# The last line fails the build when the entrypoint cannot run.
 RUN git config --global --add safe.directory /workspace \
- && git config --global init.defaultBranch main
+ && git config --global init.defaultBranch main \
+ && hive-sandbox-entrypoint true
 
 ENTRYPOINT ["hive-sandbox-entrypoint"]
 # Without SANDBOX_ID and SANDBOX_SESSION_SECRET the agent stays idle so the

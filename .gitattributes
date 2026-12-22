@@ -1,0 +1,2 @@
+# These scripts run in Linux, which cannot start a script with CRLF line endings.
+*.sh text eol=lf

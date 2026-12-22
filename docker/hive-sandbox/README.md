@@ -12,7 +12,7 @@
 
 База — `debian:bookworm-slim`, закреплённый по digest. `curl` и `unzip` ставятся только на стадии скачивания Node и Bun и в итоговый образ не попадают. Если uid или gid 1000 уже заняты, сборка останавливается и пишет, кем занят номер. На этой базе Debian их нет.
 
-В окружении включены `WATCHPACK_POLLING=true` и `CHOKIDAR_USEPOLLING=true`: bind mount с Windows не отдаёт события inotify. Контракт и так велит агенту выставить их процессу `dev`.
+В окружении включены `WATCHPACK_POLLING=1000` и `CHOKIDAR_USEPOLLING=true`: bind mount с Windows не отдаёт события inotify. Число — интервал в миллисекундах, а `true` означало бы пять секунд. Контракт и так велит агенту выставить их процессу `dev`. Turbopack в Next.js 16.0.7 правок не видит и с опросом, поэтому демо-сайт запускает `next dev --webpack`.
 
 ## Что делает запуск
 

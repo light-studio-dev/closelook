@@ -1,8 +1,8 @@
+import { describe, expect, test } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { connect as connectTcp, createServer } from 'node:net';
 import { gzipSync } from 'node:zlib';
-import { describe, expect, test } from 'bun:test';
 
 import { SANDBOX_ID, withAgent, withWorkspace } from './helpers';
 
@@ -501,6 +501,60 @@ describe('preview gateway', () => {
         }
     });
 
+    test('waits for a page that needs more than ten seconds to answer', async () => {
+        // The first compile on one CPU can take this long, and no byte moves
+        // until it is done. Bun.serve drops such a connection by default.
+        const dev = createHttpServer((_req, res) => {
+            setTimeout(() => {
+                res.end('slow page');
+            }, 13_000);
+        });
+        await listen(dev);
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const page = await httpExchange(agent.port, hostName(), '/', 18_000);
+                        expect(page.status).toBe(200);
+                        expect(page.body).toContain('slow page');
+                    },
+                    { previewHost: hostName(), devPort: portOf(dev) },
+                );
+            });
+        } finally {
+            dev.close();
+        }
+    }, 25_000);
+
+    test('answers 502 when the dev server ends in the middle of the headers', async () => {
+        const dev = createServer((socket) => {
+            socket.on('error', () => undefined);
+            socket.once('data', () => {
+                socket.end('HTTP/1.1 200 OK\r\nContent-Ty');
+            });
+        });
+        await new Promise<void>((resolve) => {
+            dev.listen(0, '127.0.0.1', resolve);
+        });
+        const address = dev.address();
+        const devPort = typeof address === 'object' && address !== null ? address.port : 0;
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const page = await httpExchange(agent.port, hostName(), '/');
+                        expect(page.status).toBe(502);
+                    },
+                    { previewHost: hostName(), devPort },
+                );
+            });
+        } finally {
+            dev.close();
+        }
+    });
+
     test('answers 502 until the dev port accepts a connection', async () => {
         const devPort = await closedPort();
         await withWorkspace(async (dir) => {
@@ -526,6 +580,7 @@ function httpExchange(
     port: number,
     host: string,
     requestPath: string,
+    timeoutMs = 2000,
 ): Promise<{ status: number; body: string }> {
     return new Promise((resolve, reject) => {
         const chunks: Buffer[] = [];
@@ -548,7 +603,7 @@ function httpExchange(
                 body: split.slice(1).join('\r\n\r\n'),
             });
         };
-        const timer = setTimeout(finish, 2000);
+        const timer = setTimeout(finish, timeoutMs);
         socket.on('data', (chunk: Buffer) => {
             chunks.push(chunk);
             const raw = Buffer.concat(chunks);
