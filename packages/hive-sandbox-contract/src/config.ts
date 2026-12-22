@@ -70,7 +70,8 @@ export const HIVE_SANDBOX_DEFAULTS = {
     devPort: 3000,
     devTaskId: 'dev',
     setupCommand: 'bun install',
-    setupTimeoutSeconds: 600,
+    /** 30 minutes. On a slow connection the packages of the demo site alone took 11. */
+    setupTimeoutSeconds: 1800,
     watchPolling: true,
     watchPollMs: 1000,
     cpus: 1,

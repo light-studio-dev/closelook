@@ -10,7 +10,7 @@
 
 Команды: `exec.run` (строка для `sh -lc`, ненулевой код — ошибка `-32010`, таймаут — код 124) и фоновые `exec.spawn`, `exec.open`, `exec.restart`, `exec.kill`. Вывод фонового процесса — уведомления `exec.output`.
 
-Задача `dev`: при старте контейнера, если нет `node_modules`, выполняется `SANDBOX_SETUP_COMMAND` (`bun install`), затем `SANDBOX_DEV_COMMAND` (`bun run dev`). Пока идёт установка или порт ещё не принял соединение, `task.get` возвращает `starting`. Дальше `running`, после `task.stop` — `stopped`, при ошибке установки — `error`. `task.open` отдаёт хвост лога (`SANDBOX_TASK_LOG_BYTES`), затем идут `task.output`. `task.setup` выполняет установку и возвращает `{ output, exitCode }` даже при ненулевом коде.
+Задача `dev`: при старте контейнера и при перезапуске выполняется `SANDBOX_SETUP_COMMAND` (`bun install`), затем `SANDBOX_DEV_COMMAND` (`bun run dev`). Если установка не удалась, но `node_modules` есть, сайт всё равно запускается. Пока идёт установка или порт ещё не принял соединение, `task.get` возвращает `starting`. Дальше `running`, после `task.stop` — `stopped`, при ошибке установки без `node_modules` — `error`. `task.open` отдаёт хвост лога (`SANDBOX_TASK_LOG_BYTES`), затем идут `task.output`. `task.setup` выполняет установку и возвращает `{ output, exitCode }` даже при ненулевом коде.
 
 Терминал: `pty.create`, `pty.open`, `pty.write`, `pty.resize`, `pty.run`, `pty.kill`. Оболочка — интерактивный `bash`, если он есть, иначе `sh`. Каталог — корень проекта, `TERM=xterm-256color`.
 
@@ -37,4 +37,4 @@ bun --filter @onlook/hive-sandbox-agent typecheck
 bun packages/hive-sandbox-agent/scripts/docker-smoke.ts
 ```
 
-Скрипт собирает бандл, образ `hive-sandbox-base`, контейнер `hive-sandbox-agent-smoke` и проверяет сокет, страницу превью и websocket HMR с хоста. Порт на хосте — `13511`, не 3100, 8083 и не 55320–55329. Контейнер в конце удаляется. Первый `bun install` и подъём `next dev` на 1 CPU занимают несколько минут.
+Скрипт работает и в Windows. Он собирает бандл, образ `hive-sandbox-base`, контейнер `hive-sandbox-agent-smoke` и проверяет сокет, страницу превью и websocket HMR с хоста. Порт на хосте — `13511`, не 3100, 8083 и не 55320–55329. Контейнер в конце удаляется. Первый `bun install` и подъём `next dev` на 1 CPU занимают несколько минут.

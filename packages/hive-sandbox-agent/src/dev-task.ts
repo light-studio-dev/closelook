@@ -107,13 +107,18 @@ export class DevTask {
     private async cycle(generation: number): Promise<void> {
         await this.killHandle();
         if (generation !== this.generation) return;
-        if (!(await this.hasNodeModules())) {
-            const setup = await this.runSetup((text) => this.note(text));
-            if (generation !== this.generation) return;
-            if (setup.exitCode !== 0) {
+        // Every time, not only without node_modules. The folder can come from an
+        // install that was cut off, or from Windows, with programs that do not
+        // run here. When nothing is missing this takes a fraction of a second.
+        const hadPackages = await this.hasNodeModules();
+        const setup = await this.runSetup((text) => this.note(text));
+        if (generation !== this.generation) return;
+        if (setup.exitCode !== 0) {
+            if (!hadPackages) {
                 this.state = 'error';
                 return;
             }
+            await this.note('The install failed. Starting with the packages that are there.\n');
         }
         if (generation !== this.generation) return;
         // The previous listener must be gone before a new process can bind the port.

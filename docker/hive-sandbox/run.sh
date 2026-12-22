@@ -103,7 +103,6 @@ run_container() {
       --memory=2g \
       --memory-swap=2g \
       --security-opt no-new-privileges:true \
-      --init \
       --mount "$MOUNT_SPEC" \
       -w /workspace \
       -p "127.0.0.1:${GATEWAY_PORT}:${GATEWAY_PORT}" \
@@ -121,7 +120,6 @@ run_container() {
       --memory=2g \
       --memory-swap=2g \
       --security-opt no-new-privileges:true \
-      --init \
       --mount "$MOUNT_SPEC" \
       -w /workspace \
       -p "127.0.0.1:${GATEWAY_PORT}:${GATEWAY_PORT}" \
