@@ -1,7 +1,9 @@
 import {
+    buildPreviewUrl,
     HIVE_SANDBOX_DEFAULTS,
     HIVE_SANDBOX_ENV,
     isSandboxId,
+    previewHostname,
 } from '@onlook/hive-sandbox-contract';
 
 /** Ports Closelook already uses. The agent must not bind them. */
@@ -135,7 +137,11 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): EnvConf
             sessionSecret,
             workspaceDir: env[HIVE_SANDBOX_ENV.workspaceDir] ?? HIVE_SANDBOX_DEFAULTS.workspaceDir,
             port: readInt(env, HIVE_SANDBOX_ENV.gatewayPort, HIVE_SANDBOX_DEFAULTS.gatewayPort),
-            previewHost: previewRaw === '' ? null : hostnameOnly(previewRaw),
+            // Null would turn the check off and serve the preview under any name.
+            previewHost:
+                previewRaw === ''
+                    ? previewHostname(buildPreviewUrl(sandboxId))
+                    : hostnameOnly(previewRaw),
             watchPolling: readBool(
                 env,
                 HIVE_SANDBOX_ENV.watchPolling,
