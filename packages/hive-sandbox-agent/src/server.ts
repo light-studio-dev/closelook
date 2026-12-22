@@ -1,4 +1,4 @@
-import type { WsCloseCode } from '@onlook/hive-sandbox-contract';
+import type { AgentStatusResponse, WsCloseCode } from '@onlook/hive-sandbox-contract';
 import { HIVE_SANDBOX_DEFAULTS, JSONRPC_VERSION } from '@onlook/hive-sandbox-contract';
 
 import type { AgentConfig, AgentConfigInput } from './config';
@@ -137,6 +137,17 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                 });
                 const upgraded = bunServer.upgrade(req, { data });
                 if (upgraded) return undefined;
+                // For the manager. Unlike a socket this does not count as activity.
+                if (req.method === 'GET' && data.ok) {
+                    const status: AgentStatusResponse = {
+                        dev: {
+                            taskId: HIVE_SANDBOX_DEFAULTS.devTaskId,
+                            state: runtime.task.info().state,
+                            port: config.devPort,
+                        },
+                    };
+                    return Response.json(status);
+                }
                 return text('Upgrade Required', 426);
             }
             if (options.preview) return options.preview(req);

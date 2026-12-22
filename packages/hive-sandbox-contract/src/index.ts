@@ -51,6 +51,7 @@ export { MANAGER_API_PREFIX, MANAGER_ROUTES } from './manager';
 export type {
     ActivityReportRequest,
     ActivityReportResponse,
+    AgentStatusResponse,
     CreateSandboxFromGitRequest,
     CreateSandboxRequest,
     CreateSandboxResponse,

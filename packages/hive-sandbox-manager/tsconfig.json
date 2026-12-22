@@ -1,0 +1,9 @@
+{
+    "extends": "@onlook/typescript/base.json",
+    "compilerOptions": {
+        "baseUrl": ".",
+        "types": ["node", "bun-types"]
+    },
+    "include": ["src", "test", "scripts"],
+    "exclude": ["node_modules"]
+}

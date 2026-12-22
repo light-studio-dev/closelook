@@ -61,7 +61,7 @@
 Правила шлюза, все на одном слушающем порту:
 
 1. Имя хоста (без порта) равно `SANDBOX_PREVIEW_HOST`, который manager кладёт в контейнер. Если переменной нет, это `<id>.sbx.localhost`. Иначе **421**. Запрос на `localhost:13500` превью не отдаёт: origin должен быть `<id>.sbx.localhost`.
-2. Путь ровно `/_agent` — WebSocket агента. Нужен токен. Другие пути под `/_agent/...` не используются.
+2. Путь ровно `/_agent` — WebSocket агента. Нужен токен. Другие пути под `/_agent/...` не используются. Обычный `GET` на этот путь с токеном в `Authorization` отвечает `{ "dev": { "taskId": "dev", "state": "running", "port": 3000 } }`. Так состояние узнаёт manager: это не соединение, поэтому сну оно не мешает.
 3. Любой другой путь, включая `/_next/webpack-hmr`, проксируется на `127.0.0.1:<SANDBOX_DEV_PORT>` вместе с заголовками `Upgrade` и `Connection`. Токен агента для превью и для HMR **не** нужен и на `next dev` не передаётся. Заголовок `Authorization` самого сайта проходит.
 4. Пока dev-порт не слушает, шлюз отвечает **502** текстом `dev server is not ready`. Промежуточной страницы согласия нет. Когда порт слушает, шлюз ждёт ответа без предела по времени: первая сборка страницы бывает дольше 10 секунд.
 5. Агент слушает шлюз сразу, ещё до `bun install`. Файловый WebSocket доступен во время установки зависимостей.
@@ -76,7 +76,8 @@
 - пользователь не root, `--security-opt no-new-privileges`, без `--privileged`;
 - `docker.sock` в контейнер не монтируется;
 - bind mount только папки проекта на `/workspace`;
-- попытка лимита диска `SANDBOX_DISK_MB`. Если демон отклоняет лимит, контейнер всё равно стартует, а в статусе `limits.diskLimitEnforced: false`.
+- `--init` не ставится: `tini` уже есть в образе, а процесс 1 от Docker сохранил бы секрет песочницы в своём окружении;
+- попытка лимита диска `SANDBOX_DISK_MB`. Если демон отклоняет лимит, контейнер всё равно стартует, в статусе `limits.diskLimitEnforced: false`, а `GET /v1/sandboxes/:id` показывает занятое место в `limits.diskUsedMb`.
 
 ## 4. Настройки
 
@@ -93,6 +94,10 @@
 | `SANDBOX_MANAGER_INTERNAL_URL` | `http://hive-sandbox-manager:13600` | агент | Куда слать активность |
 | `SANDBOX_SERVICE_KEY` | нет, обязательно, длина ≥ 16 | Closelook и manager | Служебный ключ. В контейнер песочницы не попадает |
 | `SANDBOX_PROJECT_DIR` | нет, обязательно для create | manager | Абсолютный путь папки на хосте |
+| `SANDBOX_PROJECT_MOUNT` | нет | manager | Та же папка внутри контейнера manager, только для чтения. По ней manager замечает, что папки проекта нет |
+| `SANDBOX_STATE_DIR` | `/state` | manager | Каталог файла состояния, сюда подключён том `hive-sandbox-state` |
+| `SANDBOX_IMAGE` | `hive-sandbox-base` | manager | Образ песочницы |
+| `SANDBOX_NETWORK` | `hive-sandbox` | manager | Сеть Docker, в которой manager и песочницы видят друг друга |
 | `SANDBOX_WORKSPACE_DIR` | `/workspace` | агент | Корень внутри контейнера |
 | `SANDBOX_CONTAINER_PREFIX` | `hive-sandbox-` | manager | Префикс имён |
 | `SANDBOX_IDLE_TIMEOUT_SECONDS` | `900` | manager | Сон |
@@ -108,11 +113,13 @@
 | `SANDBOX_CPUS` | `1` | manager | Лимит CPU |
 | `SANDBOX_MEMORY_MB` | `2048` | manager | Лимит RAM |
 | `SANDBOX_DISK_MB` | `3072` | manager | Лимит диска |
-| `SANDBOX_MAX_RUNNING` | `1` | manager | Сколько контейнеров запущено |
+| `SANDBOX_MAX_RUNNING` | `1` | manager | Сколько контейнеров запущено. В MVP только `1`: порт шлюза один на всех |
 | `SANDBOX_ARCHIVE_CHUNK_BYTES` | `262144` | агент | Размер куска архива до base64 |
 | `SANDBOX_TASK_LOG_BYTES` | `524288` | агент | Хвост лога задачи `dev` |
 | `SANDBOX_EXEC_TIMEOUT_MS` | `60000` | агент | Таймаут `exec.run`, если клиент не прислал свой |
 | `SANDBOX_MAX_MESSAGE_BYTES` | `33554432` | агент | Предел одного текстового кадра WebSocket |
+
+Настройки агента, которые заданы для manager, он передаёт в каждую песочницу.
 
 Путь `C:\DITT\closelook-demo` из дизайна — пример, не значение по умолчанию. Без `SANDBOX_PROJECT_DIR` create отвечает 400 `project_dir_unset`.
 
@@ -176,7 +183,7 @@ Authorization: Bearer <SANDBOX_SERVICE_KEY>
 | 404 | `not_found` | Нет такой песочницы |
 | 409 | `conflict` | Зарезервирован, в MVP штатные переходы его не возвращают |
 | 501 | `not_implemented` | fork и from-git |
-| 503 | `unavailable` | Docker не ответил |
+| 503 | `unavailable` | Docker не ответил (`docker_unavailable`) или песочница не запустилась (`start_failed`): нет образа, занят порт, контейнер сразу завершился. Подробность в `message` |
 
 Поле `message` — короткая английская строка для лога. Поле `reason` — стабильный машинный код из `MANAGER_ERROR_REASON`.
 
@@ -252,7 +259,7 @@ hs1.eyJ2IjoxLCJzaWQiOiJzYngwMTIzNDU2NyIsImlhdCI6MTczMzY4MDAwMCwiZXhwIjoxNzMzNjgz
 
 Каждый принятый отчёт записывает `lastActiveConnections` равным присланному `activeConnections` и `lastActivityAt = at`.
 
-Сон по простою один и только такой. Песочница в `running` засыпает, когда последний принятый отчёт показал `lastActiveConnections === 0` и с его `lastActivityAt` прошло **больше** `SANDBOX_IDLE_TIMEOUT_SECONDS` (по умолчанию 15 минут). Пока `lastActiveConnections` равен `null` или больше нуля, простой контейнер не останавливает, даже если отчёт давно не приходил. Явный `POST /sleep` останавливает сразу и от этого правила не зависит. `POST /start` ставит `lastActiveConnections` в `null` и `lastActivityAt` в текущее время; следующий нулевой отчёт агента заново запускает отсчёт.
+Сон по простою один и только такой. Песочница в `running` засыпает, когда последний принятый отчёт показал `lastActiveConnections === 0` и с его `lastActivityAt` прошло **больше** `SANDBOX_IDLE_TIMEOUT_SECONDS` (по умолчанию 15 минут). Пока `lastActiveConnections` равен `null` или больше нуля, простой контейнер не останавливает, даже если отчёт давно не приходил. Явный `POST /sleep` останавливает сразу и от этого правила не зависит. `POST /start` ставит `lastActivityAt` в текущее время, то есть у редактора снова есть полный срок, чтобы подключиться. Если контейнер спал, перед запуском `lastActiveConnections` становится `null`, и отсчёт начинает первый нулевой отчёт агента. Если контейнер уже работал, число не сбрасывается: ноль агент повторно не пришлёт, и песочница, к которой никто не подключился, не уснула бы никогда.
 
 ## 8. Жизненный цикл
 
@@ -271,7 +278,9 @@ starting|error → deleted     DELETE до перехода в running
 
 `deleted` по REST больше не читается: следующий `GET` даёт 404. Папка `hostPath` не удаляется.
 
-Внутренний файл состояния manager — деталь реализации T6. Наружу торчат только поля REST.
+Состояние manager — файл `state.json` в `SANDBOX_STATE_DIR`. Наружу торчат только поля REST. Повреждённый файл manager не перезаписывает и не стартует: другой копии списка нет.
+
+Перед пробуждением manager сверяет контейнер с образом и настройками. Если они изменились или контейнер удалили вручную, он создаёт контейнер заново: файлы проекта лежат на хосте и не теряются.
 
 При каждом запуске и перезапуске задачи `dev` агент сначала выполняет `SANDBOX_SETUP_COMMAND`. Когда всё установлено, это доли секунды, зато чинится прерванная установка и `node_modules` из Windows с программами для другой системы. Ошибка установки переводит `dev.state` в `error`, если каталога `node_modules` нет. Если он есть, агент пишет об ошибке в лог и запускает `dev` с тем, что установлено. Лог остаётся в буфере задачи. Файл `.codesandbox/tasks.json` агент не читает.
 
@@ -302,7 +311,7 @@ starting|error → deleted     DELETE до перехода в running
 }
 ```
 
-`templateId` только запоминается. Файлы из шаблона manager **не** копирует: содержимое — это уже лежащая на диске папка. `hostPath` без поля равен `SANDBOX_PROJECT_DIR`. Другой путь в MVP — 400 `host_path_not_allowed`. Пути нет на диске — 400 `host_path_missing`. Переменная не задана — 400 `project_dir_unset`.
+`templateId` только запоминается. Файлы из шаблона manager **не** копирует: содержимое — это уже лежащая на диске папка. `hostPath` без поля равен `SANDBOX_PROJECT_DIR`. Другой путь в MVP — 400 `host_path_not_allowed`. Пути нет на диске — 400 `host_path_missing`. Docker Desktop в Windows недостающую папку молча создаёт, поэтому, когда задан `SANDBOX_PROJECT_MOUNT`, тот же ответ даёт папка без `package.json`. Переменная не задана — 400 `project_dir_unset`.
 
 `201` и `CreateSandboxResponse`:
 
@@ -765,7 +774,7 @@ starting|error → deleted     DELETE до перехода в running
 
 Не блокируют T3–T9: значения по умолчанию уже выбраны.
 
-1. **R1, лимит диска.** Поддерживает ли Docker Desktop на машине Дени лимит 3 ГБ? Контракт велит попытаться и записать `diskLimitEnforced`. Если нет — предупреждение есть, жёсткого отказа нет.
+1. **R1, лимит диска.** Поддерживает ли Docker Desktop на машине Дени лимит 3 ГБ? Ответ: нет. Docker Desktop 4.94 с overlay2 отвечает `--storage-opt is supported only for overlay over xfs with 'pquota' mount option` (проверено 2026-12-22). Manager пробует лимит, пишет предупреждение в лог и показывает занятое место в `limits.diskUsedMb`.
 2. **R2, домен после MVP.** Шаблон `SANDBOX_PREVIEW_BASE_URL` уже позволяет убрать `{port}` и поставить `https`. Домен не выбирается.
 3. **R3, путь демо.** `SANDBOX_PROJECT_DIR` без значения по умолчанию. Пример `C:\DITT\closelook-demo` в контракт не зашит. Папка внутри WSL2 для опроса файлов надёжнее, это по-прежнему совет, не настройка.
 4. **R4, коммиты.** Контракт не добавляет автокоммиты сервиса. Клиент по-прежнему может сделать `git init` при открытии (расхождение 12). Нужно ли в T9 это отключить для hive — вопрос к Дени, на протокол не влияет.
