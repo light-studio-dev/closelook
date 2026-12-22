@@ -216,7 +216,12 @@ export async function renameWorkspacePath(
     }
     try {
         await lstat(to.absolute);
-        throw new AgentError('already_exists', 'Already exists', { path: newInput });
+        // In a Windows folder the new name leads to the file itself when only
+        // the letter case changes.
+        const sameName = from.relative.toLowerCase() === to.relative.toLowerCase();
+        if (!sameName || !(await isSameEntry(from.absolute, to.absolute))) {
+            throw new AgentError('already_exists', 'Already exists', { path: newInput });
+        }
     } catch (error) {
         if (error instanceof AgentError) throw error;
         if (fsErrorCode(error) !== 'ENOENT') throw mapFsError(error, newInput);
@@ -534,6 +539,11 @@ async function folderIds(workspace: Workspace, absolute: string): Promise<string
         folder = path.dirname(folder);
     }
     return ids;
+}
+
+async function isSameEntry(one: string, other: string): Promise<boolean> {
+    const id = await entryId(one, lstat);
+    return id !== null && id === (await entryId(other, lstat));
 }
 
 /** Null when nothing is there, or when the filesystem gives no inode numbers. */
