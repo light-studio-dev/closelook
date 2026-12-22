@@ -1,6 +1,7 @@
-# Base image for a hive-sandbox container (CLOS-7).
-# Node.js, Bun 1.3.1, and git. The agent is not installed here:
-# /opt/hive-sandbox/agent is reserved for CLOS-8 and CLOS-9.
+# Base image for a hive-sandbox container (CLOS-7, agent from CLOS-8).
+# Node.js, Bun 1.3.1, git, and the file agent at /opt/hive-sandbox/agent/agent.js.
+# agent.js is produced by packages/hive-sandbox-agent `bun run bundle` before
+# this build (run.sh and run.ps1 do that). It is not committed.
 # /workspace is empty; the project directory is bind-mounted at run time.
 # no-new-privileges, CPU, memory, and the disk limit are run flags
 # (see run.sh and run.ps1). An image cannot set them.
@@ -107,13 +108,14 @@ RUN set -eu; \
     useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash sandbox; \
     test "$(id -u sandbox)" = "1000"; \
     mkdir -p /workspace /opt/hive-sandbox/agent /home/sandbox/.bun/install/cache; \
-    printf '%s\n' 'Reserved for the hive-sandbox agent. This base image does not include it.' \
-      > /opt/hive-sandbox/agent/README; \
     chown -R sandbox:sandbox /workspace /opt/hive-sandbox /home/sandbox; \
     chmod 755 /workspace /opt/hive-sandbox /opt/hive-sandbox/agent
 
 COPY entrypoint.sh /usr/local/bin/hive-sandbox-entrypoint
-RUN chmod 755 /usr/local/bin/hive-sandbox-entrypoint
+COPY agent.js /opt/hive-sandbox/agent/agent.js
+RUN chmod 755 /usr/local/bin/hive-sandbox-entrypoint \
+ && chown sandbox:sandbox /opt/hive-sandbox/agent/agent.js \
+ && chmod 644 /opt/hive-sandbox/agent/agent.js
 
 USER sandbox
 WORKDIR /workspace
@@ -124,4 +126,6 @@ RUN git config --global --add safe.directory /workspace \
  && git config --global init.defaultBranch main
 
 ENTRYPOINT ["hive-sandbox-entrypoint"]
-CMD ["sleep", "infinity"]
+# Without SANDBOX_ID and SANDBOX_SESSION_SECRET the agent stays idle so the
+# container can still be entered with docker exec. The manager sets both.
+CMD ["bun", "/opt/hive-sandbox/agent/agent.js"]

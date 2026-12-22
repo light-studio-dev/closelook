@@ -1,0 +1,49 @@
+{
+    "name": "@onlook/hive-sandbox-agent",
+    "description": "In-container hive-sandbox agent: files, archive, and watch over WebSocket JSON-RPC",
+    "version": "0.0.0",
+    "private": true,
+    "type": "module",
+    "main": "./src/index.ts",
+    "module": "./src/index.ts",
+    "types": "./src/index.ts",
+    "exports": {
+        ".": "./src/index.ts"
+    },
+    "scripts": {
+        "clean": "rm -rf node_modules",
+        "lint": "eslint . --max-warnings 0",
+        "format": "eslint --fix .",
+        "typecheck": "tsc --noEmit",
+        "test": "bun test",
+        "start": "bun src/main.ts",
+        "bundle": "bun build src/main.ts --outfile ../../docker/hive-sandbox/agent.js --target bun",
+        "smoke": "bun scripts/docker-smoke.ts"
+    },
+    "keywords": [
+        "onlook",
+        "closelook",
+        "sandbox"
+    ],
+    "author": {
+        "name": "Onlook",
+        "email": "contact@onlook.com"
+    },
+    "license": "Apache-2.0",
+    "homepage": "https://onlook.com",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/onlook-dev/onlook.git"
+    },
+    "dependencies": {
+        "@onlook/hive-sandbox-contract": "workspace:*"
+    },
+    "devDependencies": {
+        "@onlook/eslint": "*",
+        "@onlook/typescript": "*",
+        "@types/node": "^20.14.10",
+        "bun-types": "1.3.1",
+        "eslint": "^9.0.0",
+        "typescript": "^5.5.4"
+    }
+}

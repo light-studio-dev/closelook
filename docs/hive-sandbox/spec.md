@@ -588,14 +588,14 @@ starting|error → deleted     DELETE до перехода в running
 
 Кнопка скачивания в `sandbox/index.ts` сохраняет файл как `<имя>-<время>.zip`. Архив протокола — tar.gz, не zip. Как назвать файл и нужно ли перепаковывать, решает T9. До этого провайдер не должен отдавать gzip-байты под именем `.zip`.
 
-`fs.watch` — `{ path, recursive?, excludes? }`. Без `excludes` агент ничего не прячет: sync engine присылает свой список. Result `{ "watchId": "w1" }`.
+`fs.watch` — `{ path, recursive?, excludes? }`. Агент всегда прячет `node_modules` и `.next`, даже если `excludes` не прислан: это нижняя граница опроса. Имена из `excludes` добавляются к ней. `fs.list` этот пол не применяет. Result `{ "watchId": "w1" }`.
 
 Событие `fs.watch.event`:
 
 - `add`, `change`, `remove` и массив `paths`;
 - `rename` и кортеж `paths: [oldPath, newPath]`.
 
-`HiveSandboxProvider` превращает `rename` в `WatchEvent` `{ type: "change", paths: [old, new] }`. Sync engine считает `change` из двух путей переименованием. События под `excludes` агент не шлёт.
+`HiveSandboxProvider` превращает `rename` в `WatchEvent` `{ type: "change", paths: [old, new] }`. Sync engine считает `change` из двух путей переименованием. События под `excludes`, а также под всегда скрытыми `node_modules` и `.next`, агент не шлёт.
 
 `fs.unwatch` — `{ watchId }`. Неизвестный id — `not_found`.
 

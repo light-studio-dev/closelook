@@ -47,3 +47,6 @@ mise.toml
 
 # Temporary files
 .tmp/
+
+# Built by docker/hive-sandbox/run.sh before the image build. Not source.
+docker/hive-sandbox/agent.js

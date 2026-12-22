@@ -89,7 +89,8 @@ export const HIVE_SANDBOX_DEFAULTS = {
 /**
  * Used when `fs.archive` omits `excludes`.
  * Kept in sync with `EXCLUDED_SYNC_PATHS` in `packages/constants/src/files.ts`.
- * `fs.list` and `fs.watch` do not apply this list unless the caller sends it.
+ * `fs.list` does not apply this list unless the caller sends it.
+ * `fs.watch` always excludes `node_modules` and `.next`, then adds the caller's list.
  */
 export const DEFAULT_ARCHIVE_EXCLUDES = [
     'node_modules',
