@@ -34,10 +34,9 @@ if (-not (Test-Path -LiteralPath $ProjectDir -PathType Container)) {
 
 $ProjectDir = (Resolve-Path -LiteralPath $ProjectDir).Path
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
-# Docker parses --mount as CSV. Quote the whole src=... field so a comma or a
-# quote in the path stays inside that field.
-$srcField = '"' + (("src=$ProjectDir") -replace '"', '""') + '"'
-$MountSpec = "type=bind,$srcField,dst=/workspace"
+# Not --mount: it is parsed as CSV, so a comma in the path needs quotes around the
+# field, and Windows PowerShell 5.1 cannot pass quotes on inside an argument.
+$VolumeSpec = "${ProjectDir}:/workspace"
 
 docker container inspect $Name 1>$null 2>$null
 if ($LASTEXITCODE -eq 0) {
@@ -62,6 +61,19 @@ Write-Host "Building $Image"
 docker build -t $Image $Here
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+$GatewayPort = if ($env:SANDBOX_GATEWAY_PORT) { $env:SANDBOX_GATEWAY_PORT } else { "13500" }
+$ForbiddenPorts = @("3100", "8083", "55320", "55321", "55322", "55323", "55324", "55325", "55326", "55327", "55328", "55329")
+if ($ForbiddenPorts -contains $GatewayPort) {
+    Write-Error "Refusing to publish port ${GatewayPort}: Closelook already uses it."
+    exit 1
+}
+$PreviewHost = $env:SANDBOX_PREVIEW_HOST
+if ($env:SANDBOX_ID -and -not $PreviewHost) {
+    $PreviewHost = "$($env:SANDBOX_ID).sbx.localhost"
+}
+$ManagerUrl = $env:SANDBOX_MANAGER_INTERNAL_URL
+if ($null -eq $ManagerUrl) { $ManagerUrl = "" }
+
 $runArgs = @(
     "run", "-d",
     "--name", $Name,
@@ -69,9 +81,14 @@ $runArgs = @(
     "--memory=2g",
     "--memory-swap=2g",
     "--security-opt", "no-new-privileges:true",
-    "--init",
-    "--mount", $MountSpec,
-    "-w", "/workspace"
+    "--volume", $VolumeSpec,
+    "-w", "/workspace",
+    "-p", "127.0.0.1:${GatewayPort}:${GatewayPort}",
+    "-e", "SANDBOX_GATEWAY_PORT=$GatewayPort",
+    "-e", "SANDBOX_ID=$($env:SANDBOX_ID)",
+    "-e", "SANDBOX_SESSION_SECRET=$($env:SANDBOX_SESSION_SECRET)",
+    "-e", "SANDBOX_PREVIEW_HOST=$PreviewHost",
+    "-e", "SANDBOX_MANAGER_INTERNAL_URL=$ManagerUrl"
 )
 
 # 3 GiB plus 64 MiB, in 1 KiB blocks. A real 3 GiB cap stays under this.
@@ -129,4 +146,10 @@ Report-Disk $diskState
 Report-Workspace
 
 Write-Host "Started $Name from $Image. $ProjectDir -> /workspace"
-Write-Host "No host ports are published. next dev stays on 127.0.0.1:3000 inside the container."
+Write-Host "Gateway 127.0.0.1:${GatewayPort} -> container ${GatewayPort}. next dev stays on 127.0.0.1:3000 inside the container."
+if ($env:SANDBOX_ID -and $env:SANDBOX_SESSION_SECRET) {
+    Write-Host "Preview: http://${PreviewHost}:${GatewayPort}"
+    Write-Host "Agent: ws://${PreviewHost}:${GatewayPort}/_agent"
+} else {
+    Write-Host "SANDBOX_ID or SANDBOX_SESSION_SECRET is unset. The agent stays idle and does not start next dev."
+}

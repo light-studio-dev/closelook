@@ -1,8 +1,8 @@
+import { describe, expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
-import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { connect as connectTcp } from 'node:net';
 import path from 'node:path';
-import { describe, expect, test } from 'bun:test';
 
 import { AGENT_ERROR_CODE, WS_CLOSE_CODE } from '@onlook/hive-sandbox-contract';
 
@@ -213,6 +213,93 @@ describe('agent protocol', () => {
         });
     });
 
+    test('saves every file when many writes arrive at once', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const client = await AgentClient.connect(
+                    `ws://127.0.0.1:${String(agent.port)}/_agent?token=${token}`,
+                );
+                // The editor does this when it opens a project.
+                const names = Array.from(
+                    { length: 300 },
+                    (_, index) => `page-${String(index)}.tsx`,
+                );
+                const replies = await Promise.all(
+                    names.map((name) =>
+                        client.call(
+                            'fs.write',
+                            { path: name, type: 'text', content: name },
+                            20_000,
+                        ),
+                    ),
+                );
+                expect(replies.filter((reply) => reply.error !== undefined).length).toBe(0);
+                expect((await readdir(dir)).sort()).toEqual([...names].sort());
+                client.close();
+            });
+        });
+    }, 30_000);
+
+    test('two requests of the largest size can wait at once', async () => {
+        const maxMessageBytes = 64 * 1024;
+        const params = { path: 'a', type: 'text', content: '' };
+        const frame = JSON.stringify({ jsonrpc: '2.0', id: '1', method: 'fs.write', params });
+        const largest = { ...params, content: 'x'.repeat(maxMessageBytes - frame.length) };
+        await withWorkspace(async (dir) => {
+            await withAgent(
+                dir,
+                async (agent, token) => {
+                    const client = await AgentClient.connect(
+                        `ws://127.0.0.1:${String(agent.port)}/_agent?token=${token}`,
+                    );
+                    const replies = await Promise.all([
+                        client.call('fs.write', largest),
+                        client.call('fs.write', largest),
+                    ]);
+                    expect(replies.map((reply) => reply.result)).toEqual([
+                        { ok: true },
+                        { ok: true },
+                    ]);
+                    client.close();
+                },
+                { maxMessageBytes },
+            );
+        });
+    });
+
+    test('refuses a request only while too much data is waiting', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(
+                dir,
+                async (agent, token) => {
+                    const client = await AgentClient.connect(
+                        `ws://127.0.0.1:${String(agent.port)}/_agent?token=${token}`,
+                    );
+                    const write = (name: string) =>
+                        client.call('fs.write', {
+                            path: name,
+                            type: 'text',
+                            content: 'x'.repeat(40_000),
+                        });
+                    // Keeps the writes below waiting. Three of them fit into the
+                    // room for two messages of the largest size, four do not.
+                    const busy = client.call('exec.run', { command: 'sleep 0.5' });
+                    const replies = await Promise.all(['a', 'b', 'c', 'd'].map(write));
+                    await busy;
+                    expect(replies.map((reply) => reply.error?.message)).toEqual([
+                        undefined,
+                        undefined,
+                        undefined,
+                        'Too many queued requests',
+                    ]);
+                    expect((await write('d')).result).toEqual({ ok: true });
+                    client.close();
+                },
+                { maxMessageBytes: 64 * 1024 },
+            );
+        });
+    });
+
     test('streams a tar.gz archive in base64 chunks', async () => {
         await withWorkspace(async (dir) => {
             await writeFile(path.join(dir, 'keep.txt'), 'hello');
@@ -306,19 +393,21 @@ describe('agent protocol', () => {
         });
     });
 
-    test('rejects unknown methods, numeric ids, and leaves commands unimplemented', async () => {
+    test('rejects unknown methods and numeric ids', async () => {
         await withWorkspace(async (dir) => {
             await withAgent(dir, async (agent, token) => {
                 const client = await AgentClient.connect(agentUrl(agent.port, token));
                 const missing = await client.call('fs.nope', {});
                 expectError(missing, AGENT_ERROR_CODE.methodNotFound);
 
-                const later = await client.call('exec.run', { command: 'true' });
-                expectError(later, AGENT_ERROR_CODE.notImplemented, 'not_implemented');
+                const ran = await client.call('exec.run', { command: 'true' });
+                expect(asRecord(ran.result).exitCode).toBe(0);
                 const dev = await client.call('task.get', { id: 'dev' });
-                expectError(dev, AGENT_ERROR_CODE.notImplemented, 'not_implemented');
-                const pty = await client.call('pty.create', {});
-                expectError(pty, AGENT_ERROR_CODE.notImplemented, 'not_implemented');
+                expect(asRecord(dev.result).state).toBe('idle');
+                const created = await client.call('pty.create', {});
+                const ptyId = asRecord(created.result).id;
+                expect(typeof ptyId).toBe('string');
+                expect((await client.call('pty.kill', { id: ptyId })).result).toEqual({ ok: true });
 
                 const bad = await rawCall(agent.port, token, {
                     jsonrpc: '2.0',
@@ -377,9 +466,9 @@ describe('agent protocol', () => {
                     ).toBe(426);
                     expect(
                         await httpStatus(agent.port, `${SANDBOX_ID}.sbx.localhost`, '/index'),
-                    ).toBe(404);
+                    ).toBe(502);
                 },
-                { previewHost: `${SANDBOX_ID}.sbx.localhost` },
+                { previewHost: `${SANDBOX_ID}.sbx.localhost`, devPort: 13521 },
             );
         });
     });
@@ -423,21 +512,56 @@ function pathsOf(event: { params: Record<string, unknown> }): string[] {
 }
 
 function httpStatus(port: number, host: string, requestPath: string): Promise<number> {
+    return readHttp(port, host, requestPath).then((response) => response.status);
+}
+
+/**
+ * Bun 1.3.1 keeps the TCP connection open after an async preview response.
+ * A complete Content-Length body is the response; don't wait for FIN.
+ */
+function readHttp(
+    port: number,
+    host: string,
+    requestPath: string,
+): Promise<{ status: number; body: string }> {
     return new Promise((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let settled = false;
         const socket = connectTcp(port, '127.0.0.1', () => {
             socket.write(
                 `GET ${requestPath} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
             );
         });
-        const chunks: Buffer[] = [];
+        const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            socket.destroy();
+            const raw = Buffer.concat(chunks).toString('utf8');
+            const split = raw.split('\r\n\r\n');
+            const head = split[0] ?? '';
+            resolve({
+                status: Number(head.split(' ')[1]),
+                body: split.slice(1).join('\r\n\r\n'),
+            });
+        };
+        const timer = setTimeout(finish, 2000);
         socket.on('data', (chunk: Buffer) => {
             chunks.push(chunk);
+            const raw = Buffer.concat(chunks);
+            const marker = raw.indexOf('\r\n\r\n');
+            if (marker === -1) return;
+            const head = raw.subarray(0, marker).toString('utf8');
+            const match = /content-length:\s*(\d+)/i.exec(head);
+            if (match?.[1] !== undefined && raw.length >= marker + 4 + Number(match[1])) finish();
         });
-        socket.on('end', () => {
-            const status = Number(Buffer.concat(chunks).toString('utf8').split(' ')[1]);
-            resolve(status);
+        socket.on('end', finish);
+        socket.on('error', (error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(error);
         });
-        socket.on('error', reject);
     });
 }
 

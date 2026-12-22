@@ -50,6 +50,7 @@ export async function withAgent(
             watchPolling: true,
             watchPollMs: 50,
             watchNative: false,
+            startDevTask: false,
             ...overrides,
             workspaceDir: dir,
         },

@@ -1,4 +1,4 @@
-# Base image for a hive-sandbox container (CLOS-7, agent from CLOS-8).
+# Base image for a hive-sandbox container (CLOS-7, agent from CLOS-8 and CLOS-9).
 # Node.js, Bun 1.3.1, git, and the file agent at /opt/hive-sandbox/agent/agent.js.
 # agent.js is produced by packages/hive-sandbox-agent `bun run bundle` before
 # this build (run.sh and run.ps1 do that). It is not committed.
@@ -60,10 +60,11 @@ LABEL org.opencontainers.image.title="hive-sandbox-base" \
 # Bind mounts from Windows do not deliver inotify. Polling matches the
 # contract default SANDBOX_WATCH_POLLING=true. The agent also sets these
 # on the dev process; having them in the image makes a manual `bun run dev` work.
+# WATCHPACK_POLLING is the interval in ms. `true` would mean five seconds.
 ENV SANDBOX_WORKSPACE_DIR=/workspace \
     HOME=/home/sandbox \
     BUN_INSTALL_CACHE_DIR=/home/sandbox/.bun/install/cache \
-    WATCHPACK_POLLING=true \
+    WATCHPACK_POLLING=1000 \
     CHOKIDAR_USEPOLLING=true \
     NEXT_TELEMETRY_DISABLED=1
 
@@ -76,7 +77,8 @@ RUN set -eu; \
       bash \
       ca-certificates \
       git \
-      libstdc++6; \
+      libstdc++6 \
+      tini; \
     rm -rf /var/lib/apt/lists/*; \
     chmod 755 /usr/local/bin/bun; \
     ln -s /usr/local/bin/bun /usr/local/bin/bunx; \
@@ -108,13 +110,16 @@ RUN set -eu; \
     useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash sandbox; \
     test "$(id -u sandbox)" = "1000"; \
     mkdir -p /workspace /opt/hive-sandbox/agent /home/sandbox/.bun/install/cache; \
-    chown -R sandbox:sandbox /workspace /opt/hive-sandbox /home/sandbox; \
+    chown -R sandbox:sandbox /workspace /home/sandbox; \
     chmod 755 /workspace /opt/hive-sandbox /opt/hive-sandbox/agent
 
 COPY entrypoint.sh /usr/local/bin/hive-sandbox-entrypoint
+# The agent belongs to root, so that project code cannot change it for the next start.
 COPY agent.js /opt/hive-sandbox/agent/agent.js
-RUN chmod 755 /usr/local/bin/hive-sandbox-entrypoint \
- && chown sandbox:sandbox /opt/hive-sandbox/agent/agent.js \
+# A Windows checkout can hand over CRLF line endings, and Linux then looks for an
+# interpreter called "/bin/sh\r".
+RUN sed -i 's/\r$//' /usr/local/bin/hive-sandbox-entrypoint \
+ && chmod 755 /usr/local/bin/hive-sandbox-entrypoint \
  && chmod 644 /opt/hive-sandbox/agent/agent.js
 
 USER sandbox
@@ -122,10 +127,17 @@ WORKDIR /workspace
 
 # Windows bind mounts often show a different owner than uid 1000.
 # Git refuses to touch such a repository unless the directory is marked safe.
+# Files checked out on Windows have CRLF line endings. `autocrlf input` keeps git
+# from showing all of them as changed.
+# The last line fails the build when the entrypoint cannot run.
 RUN git config --global --add safe.directory /workspace \
- && git config --global init.defaultBranch main
+ && git config --global init.defaultBranch main \
+ && git config --global core.autocrlf input \
+ && hive-sandbox-entrypoint true
 
 ENTRYPOINT ["hive-sandbox-entrypoint"]
 # Without SANDBOX_ID and SANDBOX_SESSION_SECRET the agent stays idle so the
 # container can still be entered with docker exec. The manager sets both.
-CMD ["bun", "/opt/hive-sandbox/agent/agent.js"]
+# Bun reads .env and bunfig.toml of the folder it starts in. Started in /workspace,
+# the agent would take over the settings of the project and run its preload scripts.
+CMD ["sh", "-c", "cd /opt/hive-sandbox/agent && exec bun agent.js"]

@@ -199,7 +199,7 @@ export const PROVIDER_OPERATION_MAP = [
         scope: 'mvp',
         side: 'agent',
         calls: ['task.setup'],
-        note: 'RPC caller is local import only. The agent also runs setup on boot if node_modules is missing.',
+        note: 'RPC caller is local import only. The agent also runs setup before every start of the dev task.',
     },
     {
         operation: 'reload',

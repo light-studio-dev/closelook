@@ -33,63 +33,56 @@ export interface OutboundMessage {
     error?: AgentErrorObject;
 }
 
-/**
- * Methods the file agent answers with `not_implemented`.
- * T5 (commands, the dev task, the terminal) replaces these handlers.
- */
-export const LATER_METHODS = [
-    'exec.run',
-    'exec.spawn',
-    'exec.open',
-    'exec.restart',
-    'exec.kill',
-    'task.get',
-    'task.open',
-    'task.run',
-    'task.restart',
-    'task.stop',
-    'task.setup',
-    'pty.create',
-    'pty.open',
-    'pty.write',
-    'pty.resize',
-    'pty.run',
-    'pty.kill',
-    'git.status',
-] as const;
-
-export type LaterMethod = (typeof LATER_METHODS)[number];
-
 type ParsedFrame =
     | { ok: true; id: string; method: string; params: unknown }
     | { ok: false; id: string | null; error: AgentErrorObject };
 
-export class RpcRouter {
-    private readonly handlers = new Map<string, MethodHandler>();
+export interface MethodOptions {
+    /** The method can take long. Requests after it start without waiting for its end. */
+    slow?: boolean;
+}
 
-    register(method: string, handler: MethodHandler): void {
-        this.handlers.set(method, handler);
+export interface StartedRequest {
+    slow: boolean;
+    reply: Promise<OutboundMessage>;
+}
+
+export class RpcRouter {
+    private readonly methods = new Map<string, { handler: MethodHandler; slow: boolean }>();
+
+    register(method: string, handler: MethodHandler, options: MethodOptions = {}): void {
+        this.methods.set(method, { handler, slow: options.slow ?? false });
     }
 
-    async handle(raw: string, ctx: Omit<MethodContext, 'requestId'>): Promise<OutboundMessage> {
+    start(raw: string, ctx: Omit<MethodContext, 'requestId'>): StartedRequest {
         const parsed = parseRequestFrame(raw);
-        if (!parsed.ok) {
-            return { jsonrpc: JSONRPC_VERSION, id: parsed.id, error: parsed.error };
+        if (!parsed.ok) return answered(parsed.id, parsed.error);
+        const method = this.methods.get(parsed.method);
+        if (method === undefined) {
+            return answered(parsed.id, {
+                code: AGENT_ERROR_CODE.methodNotFound,
+                message: 'Method not found',
+            });
         }
-        const handler = this.handlers.get(parsed.method);
-        if (handler === undefined) {
-            return {
-                jsonrpc: JSONRPC_VERSION,
-                id: parsed.id,
-                error: { code: AGENT_ERROR_CODE.methodNotFound, message: 'Method not found' },
-            };
-        }
-        try {
-            const result = await handler(parsed.params, { ...ctx, requestId: parsed.id });
-            return { jsonrpc: JSONRPC_VERSION, id: parsed.id, result };
-        } catch (error) {
-            return { jsonrpc: JSONRPC_VERSION, id: parsed.id, error: errorObject(error) };
-        }
+        const context = { ...ctx, requestId: parsed.id };
+        return { slow: method.slow, reply: runMethod(method.handler, parsed.params, context) };
+    }
+}
+
+function answered(id: string | null, error: AgentErrorObject): StartedRequest {
+    return { slow: false, reply: Promise.resolve({ jsonrpc: JSONRPC_VERSION, id, error }) };
+}
+
+async function runMethod(
+    handler: MethodHandler,
+    params: unknown,
+    ctx: MethodContext,
+): Promise<OutboundMessage> {
+    try {
+        const result = await handler(params, ctx);
+        return { jsonrpc: JSONRPC_VERSION, id: ctx.requestId, result };
+    } catch (error) {
+        return { jsonrpc: JSONRPC_VERSION, id: ctx.requestId, error: errorObject(error) };
     }
 }
 
@@ -100,11 +93,6 @@ export function createRouter(registerFiles: (router: RpcRouter) => void): RpcRou
         requireObject(params);
         return Promise.resolve({ pong: true as const });
     });
-    for (const method of LATER_METHODS) {
-        router.register(method, () => {
-            throw new AgentError('not_implemented', 'Not implemented');
-        });
-    }
     return router;
 }
 
@@ -174,6 +162,28 @@ export function requiredString(record: Record<string, unknown>, key: string): st
     const value = record[key];
     if (typeof value !== 'string') {
         throw new AgentError('invalid_params', `Expected string ${key}`);
+    }
+    return value;
+}
+
+export function optionalString(record: Record<string, unknown>, key: string): string | undefined {
+    if (!Object.prototype.hasOwnProperty.call(record, key) || record[key] === undefined) {
+        return undefined;
+    }
+    const value = record[key];
+    if (typeof value !== 'string') {
+        throw new AgentError('invalid_params', `Expected string ${key}`);
+    }
+    return value;
+}
+
+export function optionalInteger(record: Record<string, unknown>, key: string): number | undefined {
+    if (!Object.prototype.hasOwnProperty.call(record, key) || record[key] === undefined) {
+        return undefined;
+    }
+    const value = record[key];
+    if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+        throw new AgentError('invalid_params', `Expected integer ${key}`);
     }
     return value;
 }

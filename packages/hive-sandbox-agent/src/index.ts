@@ -1,18 +1,19 @@
 import type { MethodContext, MethodHandler, RpcRouter } from './rpc';
-import { registerFileMethods } from './methods';
-import { createRouter, LATER_METHODS } from './rpc';
+import type { SandboxRuntime } from './runtime';
+import { createRouter } from './rpc';
+import { createAgentRouter } from './runtime';
 
 export { activitySignature, ActivityReporter } from './activity';
 export { FORBIDDEN_LISTEN_PORTS, loadConfigFromEnv, resolveConfig } from './config';
 export type { AgentConfig, AgentConfigInput } from './config';
 export { AgentError } from './errors';
 export { isExcluded, isInsideRoot, normalizeRelative, Workspace } from './paths';
-export { LATER_METHODS, createRouter };
+export { createRouter };
 export type { MethodContext, MethodHandler, RpcRouter };
 
-/** File methods, ping, and not_implemented stubs for commands, dev, and the terminal. */
-export function createDefaultRouter(): RpcRouter {
-    return createRouter(registerFileMethods);
+/** File methods, ping, commands, the dev task, the terminal, and git status. */
+export function createDefaultRouter(runtime: SandboxRuntime): RpcRouter {
+    return createAgentRouter(runtime);
 }
 
 export { startAgent } from './server';

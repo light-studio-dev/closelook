@@ -1,10 +1,12 @@
 # Базовый образ hive-sandbox
 
-Образ `hive-sandbox-base` — контейнер песочницы. Внутри Node.js 22.23.5, Bun 1.3.1, git и агент `/opt/hive-sandbox/agent/agent.js`. Агент принимает файловый WebSocket на `/_agent`. Команды, задача `dev`, терминал и прокси превью в этот процесс ещё не входят: их добавляет следующая задача.
+Образ `hive-sandbox-base` — контейнер песочницы. Внутри Node.js 22.23.5, Bun 1.3.1, git и агент `/opt/hive-sandbox/agent/agent.js`. Агент слушает порт шлюза (по умолчанию 13500): `/_agent` — WebSocket файлов, команд, задачи `dev` и терминала, остальные пути — превью `next dev` с порта 3000, включая WebSocket HMR.
 
 Пока в контейнер не переданы `SANDBOX_ID` и `SANDBOX_SESSION_SECRET`, агент пишет об этом и остаётся в простое. Контейнер не завершается, в него по-прежнему можно войти через `docker exec`. Manager (следующая задача) задаёт обе переменные при запуске.
 
-Пользователь — `sandbox`, uid 1000, не root. Точка входа отказывается стартовать, если процесс всё же запущен от root.
+Пользователь — `sandbox`, uid 1000, не root. Точка входа отказывается стартовать, если процесс всё же запущен от root. Файлы агента принадлежат root: код проекта их не изменит.
+
+Процесс 1 — `tini` из образа, поэтому `--init` не нужен и не должен использоваться. Окружение процесса 1 читает любой процесс того же пользователя, то есть и код проекта. Точка входа убирает оттуда `SANDBOX_SESSION_SECRET` и передаёт его агенту через stdin, а `--init` сохранил бы копию.
 
 `/workspace` в образе пустой. Папку проекта подключают bind mount при запуске, в образ она не копируется. Демо-сайт для проверки — `templates/demo-next`. `docker.sock` в образ не входит и скрипты запуска его не монтируют.
 
@@ -12,7 +14,7 @@
 
 База — `debian:bookworm-slim`, закреплённый по digest. `curl` и `unzip` ставятся только на стадии скачивания Node и Bun и в итоговый образ не попадают. Если uid или gid 1000 уже заняты, сборка останавливается и пишет, кем занят номер. На этой базе Debian их нет.
 
-В окружении включены `WATCHPACK_POLLING=true` и `CHOKIDAR_USEPOLLING=true`: bind mount с Windows не отдаёт события inotify. Контракт и так велит агенту выставить их процессу `dev`.
+В окружении включены `WATCHPACK_POLLING=1000` и `CHOKIDAR_USEPOLLING=true`: bind mount с Windows не отдаёт события inotify. Число — интервал в миллисекундах, а `true` означало бы пять секунд. Контракт и так велит агенту выставить их процессу `dev`. Turbopack в Next.js 16.0.7 правок не видит и с опросом, поэтому демо-сайт запускает `next dev --webpack`.
 
 ## Что делает запуск
 
@@ -21,11 +23,10 @@
 - `--cpus=1`
 - `--memory=2g` и `--memory-swap=2g` (дополнительного swap нет)
 - `--security-opt no-new-privileges:true`, без `--privileged`
-- `--init`
 - один bind mount: `SANDBOX_PROJECT_DIR` → `/workspace`
 - `--storage-opt size=3G`, если демон его принимает
 
-Порты на хост не публикуются. `next dev` слушает порт 3000 внутри контейнера. Порты Closelook 3100, 8083 и 55320–55329 не используются.
+`run.sh` и `run.ps1` публикуют шлюз на `127.0.0.1` (по умолчанию порт 13500). `next dev` слушает порт 3000 только внутри контейнера. Порты Closelook 3100, 8083 и 55320–55329 скрипт публиковать отказывается. Если заданы `SANDBOX_ID` и `SANDBOX_SESSION_SECRET`, агент сам ставит зависимости и запускает `bun run dev`. `bun install` идёт перед каждым запуском: так чинится и прерванная установка, и `node_modules` из Windows, а если всё на месте, это доли секунды. Без них процесс остаётся в простое, чтобы `docker exec` работал до manager. `SANDBOX_PREVIEW_HOST`, если его не передали, становится `<id>.sbx.localhost`. Пустой `SANDBOX_MANAGER_INTERNAL_URL` отключает отчёт активности, пока контейнера manager нет.
 
 Лимит `size=3G`, когда он реально включён, относится к записываемому слою контейнера (кэш Bun в домашнем каталоге), а не к папке проекта. `node_modules` и `.next` лежат на bind mount, то есть на диске хоста. Если демон отклоняет `--storage-opt`, скрипт пишет об этом и стартует контейнер без лимита. Если повторный запуск без лимита не удался, скрипт печатает ошибку и завершается с ненулевым кодом. Если демон флаг принимает, но `df /` показывает корень больше 3 ГиБ плюс 64 МиБ, скрипт пишет, что квоты нет. Порог в 4 ГиБ больше не используется: диск чуть больше 3 ГиБ не считается уложившимся. Отказ или пустая квота сами по себе запуск не блокируют — так задано в контракте.
 
@@ -33,7 +34,7 @@
 
 Перед сборкой `run.sh` и `run.ps1` собирают агент командой `bun run bundle` в `packages/hive-sandbox-agent` и кладут один файл `docker/hive-sandbox/agent.js`. Этот файл в git не входит: его порождает сборка. Нужен Bun и установленные зависимости репозитория (`bun install`), иначе импорт контракта не резолвится.
 
-Путь с запятой или кавычкой допустим: поле `src` в `--mount` передаётся одним CSV-полем в кавычках. Перевод строки в пути скрипт отвергает.
+Путь с запятой или кавычкой допустим: `run.sh` передаёт поле `src` в `--mount` одним CSV-полем в кавычках, а `run.ps1` подключает папку через `--volume`, где запятая ничего не значит. Перевод строки в пути скрипт отвергает.
 
 Имена образа и контейнера обязаны начинаться с `hive-sandbox-`. Чужие контейнеры скрипт не останавливает и не удаляет. `docker system prune` не используется.
 
@@ -57,17 +58,13 @@ docker exec hive-sandbox-demo ls /workspace
 docker exec hive-sandbox-demo whoami
 docker exec hive-sandbox-demo node --version
 docker exec hive-sandbox-demo bun --version
-docker exec -w /workspace hive-sandbox-demo bun install
-docker exec -d -w /workspace hive-sandbox-demo sh -c "bun run dev > /tmp/next-dev.log 2>&1"
-docker exec hive-sandbox-demo sh -c "tail -n 40 /tmp/next-dev.log"
-docker exec hive-sandbox-demo bun -e "const r = await fetch('http://127.0.0.1:3000/'); const t = await r.text(); if (!r.ok || !t.includes('Предметы для тихих комнат')) process.exit(1); console.log('page', r.status)"
 docker inspect hive-sandbox-demo --format "user={{.Config.User}} privileged={{.HostConfig.Privileged}} security={{json .HostConfig.SecurityOpt}} cpus={{.HostConfig.NanoCpus}} memory={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}}"
 docker inspect hive-sandbox-demo --format "{{range .Mounts}}{{.Source}} -> {{.Destination}}{{println}}{{end}}"
 ```
 
 Ожидание: `whoami` печатает `sandbox`, в `/workspace` видны файлы демо-сайта, `bun --version` — `1.3.1`, страница отвечает 200 и содержит текст главной. В списке монтирований нет `docker.sock`. `privileged` — `false`. `NanoCpus` — `1000000000` (1 CPU). `Memory` и `MemorySwap` — по 2147483648 (2 ГБ).
 
-Первый `bun install` и первый подъём `next dev` на 1 CPU занимают минуты. Лог dev лежит в `/tmp/next-dev.log` внутри контейнера. Главный процесс — агент; без секрета сессии он простаивает, и `docker exec` работает как раньше. `next dev` по-прежнему запускают вручную, пока его не подключит следующая задача.
+Первый `bun install` и первый подъём `next dev` на 1 CPU занимают минуты. Лог задачи `dev` читается через `task.open` после переподключения. С заданными `SANDBOX_ID` и `SANDBOX_SESSION_SECRET` страница открывается по `http://<id>.sbx.localhost:13500` без промежуточной страницы. Пока dev-порт не слушает, шлюз отвечает 502 `dev server is not ready`. Без секрета агент простаивает, и `docker exec` работает как раньше.
 
 Остановить только этот контейнер:
 

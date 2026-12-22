@@ -2,14 +2,15 @@ import type { WsCloseCode } from '@onlook/hive-sandbox-contract';
 import { HIVE_SANDBOX_DEFAULTS, JSONRPC_VERSION } from '@onlook/hive-sandbox-contract';
 
 import type { AgentConfig, AgentConfigInput } from './config';
+import type { PreviewSocketData } from './preview';
 import type { OutboundMessage, RpcRouter } from './rpc';
 import { ActivityReporter, disabledActivity } from './activity';
 import { FORBIDDEN_LISTEN_PORTS, resolveConfig } from './config';
 import { AgentError } from './errors';
 import { removeStaleHiveTemps } from './files';
-import { registerFileMethods } from './methods';
 import { Workspace } from './paths';
-import { createRouter } from './rpc';
+import { PreviewBridge, proxyPreview } from './preview';
+import { createAgentRouter, SandboxRuntime } from './runtime';
 import { readPresentedCredentials, verifySessionToken } from './session';
 import { WatchHub } from './watch';
 
@@ -17,9 +18,9 @@ export type PreviewHandler = (req: Request) => Response | Promise<Response>;
 
 export interface StartAgentOptions {
     config: AgentConfigInput;
-    /** T5 installs the preview reverse proxy. Without it, other paths are 404. */
+    /** Replaces the preview gateway. Tests use this; the container does not. */
     preview?: PreviewHandler;
-    /** Pass a router to replace the command, dev, and terminal stubs. */
+    /** Replaces the default router. The dev task still starts when configured. */
     router?: RpcRouter;
 }
 
@@ -31,17 +32,19 @@ export interface RunningAgent {
 }
 
 interface RejectedSocket {
+    role: 'rejected';
     ok: false;
     closeCode: WsCloseCode;
     message: string;
 }
 
 interface AcceptedSocket {
+    role: 'agent';
     ok: true;
     id: string;
     queue: Promise<void>;
     sendQueue: Promise<void>;
-    queueDepth: number;
+    queuedBytes: number;
     counted: boolean;
     closed: boolean;
     drain: (() => void) | null;
@@ -49,13 +52,15 @@ interface AcceptedSocket {
 
 /** Bun drops websocket frames once about 16 MB is buffered. Stay far below that. */
 const SEND_HIGH_WATER = 1024 * 1024;
-const MAX_QUEUED_REQUESTS = 16;
+/** Memory a waiting request takes besides its text, so many tiny ones are bounded too. */
+const QUEUED_REQUEST_OVERHEAD = 1024;
 
-type SocketData = RejectedSocket | AcceptedSocket;
+type SocketData = RejectedSocket | AcceptedSocket | PreviewSocketData;
 
 /**
- * WebSocket JSON-RPC on `/_agent`. The preview gateway (host routing to
- * `next dev`) is a T5 hook: `preview` handles every path except `/_agent`.
+ * WebSocket JSON-RPC on `/_agent`, and the preview gateway on every other path.
+ * The gateway proxies HTTP and the HMR WebSocket to `next dev`. `/_agent` is
+ * the agent socket. A request whose host is not `SANDBOX_PREVIEW_HOST` is 421.
  */
 export async function startAgent(options: StartAgentOptions): Promise<RunningAgent> {
     const config = resolveConfig(options.config);
@@ -67,7 +72,8 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
         pollMs: config.watchPollMs,
         native: config.watchNative,
     });
-    const router = options.router ?? createRouter(registerFileMethods);
+    const runtime = new SandboxRuntime(workspace, config);
+    const router = options.router ?? createAgentRouter(runtime);
     const activity =
         config.managerInternalUrl === null
             ? disabledActivity
@@ -90,12 +96,38 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
         throw new Error(`Refusing to listen on port ${String(config.port)}`);
     }
 
+    const release = (socketId: string): void => {
+        watches.closeSocket(socketId);
+        runtime.detach(socketId);
+    };
+
     const server = Bun.serve<SocketData>({
         port: config.port,
         hostname: config.listenHost,
+        // Off. By default a request is dropped after 10 s without a byte, and
+        // the first compile of a page can take longer than that.
+        idleTimeout: 0,
         fetch: (req, bunServer) => {
-            const url = new URL(req.url);
-            if (!hostAllowed(req, config.previewHost)) {
+            let url: URL;
+            try {
+                url = new URL(req.url);
+            } catch {
+                return text('Bad Request', 400);
+            }
+            let allowed = false;
+            try {
+                // Bun joins repeated Host headers into one value. Stripping the
+                // port first can hide the comma when only the first host has one
+                // (`a.example:13500, b.example`), and the proxy then throws 500.
+                const rawHost = req.headers.get('host') ?? '';
+                if (rawHost.includes(',') || rawHost.includes('\n') || rawHost.includes('\0')) {
+                    return text('Bad Request', 400);
+                }
+                allowed = hostAllowed(req, config.previewHost);
+            } catch {
+                return text('Bad Request', 400);
+            }
+            if (!allowed) {
                 return text('Misdirected Request', 421);
             }
             if (url.pathname === HIVE_SANDBOX_DEFAULTS.agentPath) {
@@ -108,23 +140,38 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                 return text('Upgrade Required', 426);
             }
             if (options.preview) return options.preview(req);
-            return text('Not Found', 404);
+            return proxyPreview(req, url, config.devPort, (data) => {
+                const upgraded = bunServer.upgrade(req, { data });
+                return upgraded;
+            });
         },
         websocket: {
             maxPayloadLength: config.maxMessageBytes,
             open(ws) {
-                if (!ws.data.ok) {
+                if (ws.data.role === 'rejected') {
                     const rejected = ws.data;
                     queueMicrotask(() => {
                         ws.close(rejected.closeCode, rejected.message);
                     });
                     return;
                 }
+                if (ws.data.role === 'preview') {
+                    const bridge = new PreviewBridge(ws, ws.data);
+                    ws.data.bridge = bridge;
+                    bridge.start();
+                    return;
+                }
                 ws.data.counted = true;
                 bump(1);
             },
             async message(ws, message) {
-                if (!ws.data.ok) return;
+                if (ws.data.role === 'rejected') return;
+                if (ws.data.role === 'preview') {
+                    if (typeof message === 'string' || Buffer.isBuffer(message)) {
+                        ws.data.bridge?.fromClient(message);
+                    }
+                    return;
+                }
                 const state = ws.data;
                 if (typeof message !== 'string') {
                     await sendFrame(ws, state, {
@@ -134,11 +181,17 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                     });
                     return;
                 }
-                if (Buffer.byteLength(message, 'utf8') > config.maxMessageBytes) {
+                const size = Buffer.byteLength(message, 'utf8');
+                if (size > config.maxMessageBytes) {
                     ws.close(1009, 'Message too big');
                     return;
                 }
-                if (state.queueDepth >= MAX_QUEUED_REQUESTS) {
+                // The editor sends every file of a project at once, so the limit
+                // is on memory, not on the number of requests. There is room for
+                // two messages of the largest size.
+                const cost = size + QUEUED_REQUEST_OVERHEAD;
+                const room = 2 * (config.maxMessageBytes + QUEUED_REQUEST_OVERHEAD);
+                if (state.queuedBytes + cost > room) {
                     await sendFrame(ws, state, {
                         jsonrpc: JSONRPC_VERSION,
                         id: requestId(message),
@@ -150,31 +203,39 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                     });
                     return;
                 }
-                state.queueDepth += 1;
-                const done = state.queue.then(async () => {
-                    try {
-                        const response = await router.handle(message, {
-                            workspace,
-                            watches,
-                            socketId: state.id,
-                            config,
-                            notify: async (method, params) => {
-                                await sendFrame(ws, state, {
-                                    jsonrpc: JSONRPC_VERSION,
-                                    method,
-                                    params,
-                                });
-                            },
-                        });
-                        await sendFrame(ws, state, response);
-                    } finally {
-                        state.queueDepth -= 1;
-                    }
-                });
-                state.queue = done.then(
-                    () => undefined,
-                    () => undefined,
+                state.queuedBytes += cost;
+                const started = state.queue.then(() =>
+                    router.start(message, {
+                        workspace,
+                        watches,
+                        socketId: state.id,
+                        config,
+                        notify: async (method, params) => {
+                            await sendFrame(ws, state, {
+                                jsonrpc: JSONRPC_VERSION,
+                                method,
+                                params,
+                            });
+                        },
+                    }),
                 );
+                const done = started
+                    .then(({ reply }) => reply)
+                    .then((response) => sendFrame(ws, state, response))
+                    .finally(() => {
+                        state.queuedBytes -= cost;
+                        // The request may have waited until after the connection
+                        // closed, and then opened a terminal or a watch for it.
+                        if (state.closed) release(state.id);
+                    });
+                // Requests start in the order they came. The next one waits until
+                // this one is done, unless this one can take long.
+                state.queue = started
+                    .then(({ slow }) => (slow ? undefined : done))
+                    .then(
+                        () => undefined,
+                        () => undefined,
+                    );
                 try {
                     await done;
                 } catch (error) {
@@ -191,19 +252,28 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                 }
             },
             drain(ws) {
-                if (!ws.data.ok) return;
+                if (ws.data.role === 'preview') {
+                    ws.data.bridge?.onDrain();
+                    return;
+                }
+                if (ws.data.role !== 'agent') return;
                 const resume = ws.data.drain;
                 ws.data.drain = null;
                 resume?.();
             },
             close(ws) {
-                if (!ws.data.ok) return;
+                if (ws.data.role === 'preview') {
+                    ws.data.closed = true;
+                    ws.data.bridge?.stop();
+                    return;
+                }
+                if (ws.data.role !== 'agent') return;
                 ws.data.closed = true;
                 const resume = ws.data.drain;
                 ws.data.drain = null;
                 resume?.();
                 if (!ws.data.counted) return;
-                watches.closeSocket(ws.data.id);
+                release(ws.data.id);
                 bump(-1);
             },
         },
@@ -215,17 +285,23 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
         throw new Error(`Refusing to listen on port ${String(port)}`);
     }
 
+    if (port === config.devPort) {
+        releaseServer(server);
+        throw new Error('Gateway port collided with the dev port');
+    }
+
+    runtime.boot();
     activity.note(sockets);
 
     return {
         port,
         host: config.listenHost,
         config,
-        stop: () => {
+        stop: async () => {
+            await runtime.shutdown();
             watches.closeAll();
             activity.stop();
             releaseServer(server);
-            return Promise.resolve();
         },
     };
 }
@@ -237,20 +313,21 @@ function authenticate(
     nextSocketId: () => string,
 ): SocketData {
     const presented = readPresentedCredentials(url, authorization);
-    if (!presented.ok) return presented;
+    if (!presented.ok) return { role: 'rejected', ...presented };
     const checked = verifySessionToken(presented.token, {
         secret: current.sessionSecret,
         sandboxId: current.sandboxId,
         nowSeconds: Math.floor(current.now().getTime() / 1000),
         skewSeconds: current.sessionClockSkewSeconds,
     });
-    if (!checked.ok) return checked;
+    if (!checked.ok) return { role: 'rejected', ...checked };
     return {
+        role: 'agent',
         ok: true,
         id: nextSocketId(),
         queue: Promise.resolve(),
         sendQueue: Promise.resolve(),
-        queueDepth: 0,
+        queuedBytes: 0,
         counted: false,
         closed: false,
         drain: null,
@@ -352,8 +429,13 @@ function requestId(raw: string): string | null {
 }
 
 function hostAllowed(req: Request, previewHost: string | null): boolean {
-    if (previewHost === null || previewHost === '') return true;
-    return requestHostname(req).toLowerCase() === previewHost.toLowerCase();
+    // Null means the check is off (unit tests). An empty configured host matches
+    // nothing: failing open would publish the preview on every name.
+    if (previewHost === null) return true;
+    if (previewHost === '') return false;
+    const host = requestHostname(req);
+    if (host === '') return false;
+    return host.toLowerCase() === previewHost.toLowerCase();
 }
 
 function requestHostname(req: Request): string {

@@ -7,7 +7,7 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +20,7 @@ const IMAGE = 'hive-sandbox-base';
 const NAME = 'hive-sandbox-agent-smoke';
 const SANDBOX_ID = 'sbx01234567';
 const SECRET = 'smoke-secret-value';
+const PREVIEW_HOST = `${SANDBOX_ID}.sbx.localhost`;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '../../..');
@@ -33,7 +34,9 @@ if (!docker) {
 const demoCopy = await mkdtemp(path.join(tmpdir(), 'hive-demo-'));
 let started = false;
 try {
-    await run('cp', ['-a', path.join(repoRoot, 'templates/demo-next/.'), demoCopy]);
+    await cp(path.join(repoRoot, 'templates/demo-next'), demoCopy, { recursive: true });
+    // The settings of the project must not get into the agent.
+    await writeFile(path.join(demoCopy, '.env'), 'SMOKE_FROM_PROJECT=yes\n');
     await run('bun', ['run', 'bundle'], {
         cwd: path.join(repoRoot, 'packages/hive-sandbox-agent'),
     });
@@ -49,7 +52,6 @@ try {
         '--memory-swap=2g',
         '--security-opt',
         'no-new-privileges:true',
-        '--init',
         '-p',
         `127.0.0.1:${String(HOST_PORT)}:${String(CONTAINER_PORT)}`,
         '-e',
@@ -62,6 +64,8 @@ try {
         'SANDBOX_WATCH_POLLING=true',
         '-e',
         'SANDBOX_WATCH_POLL_MS=200',
+        '-e',
+        `SANDBOX_PREVIEW_HOST=${PREVIEW_HOST}`,
         '-e',
         'SANDBOX_MANAGER_INTERNAL_URL=',
         '--mount',
@@ -82,8 +86,19 @@ try {
     if (rejected !== 4401)
         throw new Error(`expected close 4401 without a token, got ${String(rejected)}`);
 
-    const ws = new WebSocket(`${base}?token=${encodeURIComponent(token)}`);
+    const ws = connect(`${base}?token=${encodeURIComponent(token)}`);
     await opened(ws);
+    const environment = await rpc(ws, 'exec.run', {
+        command: `{
+            cat /proc/[0-9]*/environ | tr '\\0' '\\n' | grep '^SANDBOX_SESSION_SECRET='
+            env | grep '^SMOKE_FROM_PROJECT='
+        } 2>/dev/null | wc -l`,
+    });
+    if (String(asRecord(environment.result).output).trim() !== '0') {
+        throw new Error(
+            `a process shows the secret, or the agent read .env: ${JSON.stringify(environment)}`,
+        );
+    }
     const read = await rpc(ws, 'fs.read', { path: 'app/page.tsx' });
     const page = asRecord(read.result);
     if (
@@ -126,6 +141,8 @@ try {
     if (createHash('sha256').update(gzip).digest('hex') !== result.sha256) {
         throw new Error('archive sha256 did not match');
     }
+    await waitForPreview();
+    await checkHmr(ws, String(page.content));
     ws.close();
     console.log(`hive-sandbox agent smoke passed (${NAME}, port ${String(HOST_PORT)})`);
 } finally {
@@ -221,8 +238,17 @@ function opened(ws: WebSocket): Promise<void> {
     });
 }
 
+/** The gateway answers only for its own host name, and not every system resolves that. */
+function connect(url: string): WebSocket {
+    const Socket = WebSocket as unknown as new (
+        target: string,
+        socketOptions?: Bun.WebSocketOptions,
+    ) => WebSocket;
+    return new Socket(url, { headers: { Host: PREVIEW_HOST } });
+}
+
 function closeCode(url: string): Promise<number> {
-    const ws = new WebSocket(url);
+    const ws = connect(url);
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
             reject(new Error('timed out waiting for close'));
@@ -232,6 +258,74 @@ function closeCode(url: string): Promise<number> {
             resolve(event.code);
         });
     });
+}
+
+async function waitForPreview(): Promise<void> {
+    const start = Date.now();
+    let last = '';
+    for (;;) {
+        try {
+            const response = await fetch(`http://127.0.0.1:${String(HOST_PORT)}/`, {
+                headers: { host: PREVIEW_HOST },
+            });
+            const text = await response.text();
+            last = `${String(response.status)} ${text.slice(0, 120)}`;
+            if (response.ok && text.includes('Предметы для тихих комнат')) return;
+        } catch (error) {
+            last = error instanceof Error ? error.message : 'fetch failed';
+        }
+        if (Date.now() - start > 8 * 60 * 1000) {
+            const logs = await run('docker', ['logs', NAME], { capture: true, allowFailure: true });
+            throw new Error(`preview was not ready (${last})\n${logs}`);
+        }
+        await new Promise((resolve) => {
+            setTimeout(resolve, 2000);
+        });
+    }
+}
+
+async function checkHmr(agent: WebSocket, pageSource: string): Promise<void> {
+    const socket = connect(`ws://127.0.0.1:${String(HOST_PORT)}/_next/webpack-hmr`);
+    const opened = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+            reject(new Error('HMR websocket did not open'));
+        }, 10000);
+        socket.addEventListener('open', () => {
+            clearTimeout(timer);
+            resolve();
+        });
+        socket.addEventListener('error', () => {
+            clearTimeout(timer);
+            reject(new Error('HMR websocket failed'));
+        });
+    });
+    await opened;
+    const frames: string[] = [];
+    socket.addEventListener('message', (event) => {
+        frames.push(String(event.data).slice(0, 200));
+    });
+    socket.addEventListener('close', (event) => {
+        frames.push(`closed with code ${String(event.code)}`);
+    });
+    await sleep(500);
+    const baseline = frames.length;
+    const edited = await rpc(agent, 'fs.write', {
+        path: 'app/page.tsx',
+        type: 'text',
+        content: `${pageSource}\n// hmr smoke ${String(Date.now())}\n`,
+    });
+    if (!asRecord(edited.result).ok) throw new Error(`edit failed: ${JSON.stringify(edited)}`);
+    const start = Date.now();
+    while (!frames.slice(baseline).some((frame) => frame.includes('"built"'))) {
+        if (Date.now() - start > 20000) {
+            const task = asRecord((await rpc(agent, 'task.open', { id: 'dev' })).result);
+            throw new Error(
+                `no live refresh after a file edit\nmessages: ${JSON.stringify(frames)}\nlog: ${String(task.output)}`,
+            );
+        }
+        await sleep(50);
+    }
+    socket.close();
 }
 
 async function waitForPort(): Promise<void> {
@@ -246,6 +340,12 @@ async function waitForPort(): Promise<void> {
             setTimeout(resolve, 200);
         });
     }
+}
+
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+        setTimeout(resolve, ms);
+    });
 }
 
 async function commandOk(cmd: string, args: string[]): Promise<boolean> {

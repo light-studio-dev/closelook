@@ -216,7 +216,12 @@ export async function renameWorkspacePath(
     }
     try {
         await lstat(to.absolute);
-        throw new AgentError('already_exists', 'Already exists', { path: newInput });
+        // In a Windows folder the new name leads to the file itself when only
+        // the letter case changes.
+        const sameName = from.relative.toLowerCase() === to.relative.toLowerCase();
+        if (!sameName || !(await isSameEntry(from.absolute, to.absolute))) {
+            throw new AgentError('already_exists', 'Already exists', { path: newInput });
+        }
     } catch (error) {
         if (error instanceof AgentError) throw error;
         if (fsErrorCode(error) !== 'ENOENT') throw mapFsError(error, newInput);
@@ -240,7 +245,11 @@ export async function copyWorkspacePath(
     const source = await workspace.resolve(sourceInput);
     const target = await workspace.resolve(targetInput);
     const sourceInfo = await lstatOrThrow(source.absolute, sourceInput);
-    if (source.relative === target.relative || pathsOverlap(source.relative, target.relative)) {
+    if (
+        source.relative === target.relative ||
+        pathsOverlap(source.relative, target.relative) ||
+        (await entriesOverlap(workspace, source.absolute, target.absolute, targetInput))
+    ) {
         throw new AgentError('conflict', 'Source and target overlap', { path: targetInput });
     }
     if (sourceInfo.isDirectory() && !sourceInfo.isSymbolicLink() && !recursive) {
@@ -252,11 +261,20 @@ export async function copyWorkspacePath(
     if (targetExists && !overwrite) {
         throw new AgentError('already_exists', 'Already exists', { path: targetInput });
     }
-    if (targetExists && overwrite) {
-        await removeExisting(target.absolute, targetInput);
-    }
     await assertParentDirectory(workspace, target.absolute, targetInput);
-    await copyEntry(source.absolute, target.absolute, sourceInfo, sourceInput);
+    if (!targetExists) {
+        await copyEntry(source.absolute, target.absolute, sourceInfo, sourceInput);
+        return { ok: true };
+    }
+    // The old target stays in place until the whole copy is ready.
+    const copy = temporarySibling(target.absolute);
+    try {
+        await copyEntry(source.absolute, copy, sourceInfo, sourceInput);
+        await replaceEntry(copy, target.absolute);
+    } catch (error) {
+        await rm(copy, { recursive: true, force: true }).catch(() => undefined);
+        throw mapFsError(error, targetInput);
+    }
     return { ok: true };
 }
 
@@ -360,18 +378,29 @@ async function copyEntry(
     }
 }
 
-async function removeExisting(absolute: string, input: string): Promise<void> {
-    try {
-        const info = await lstat(absolute);
-        if (info.isSymbolicLink() || !info.isDirectory()) {
-            await unlink(absolute);
-            return;
-        }
-        await rm(absolute, { recursive: true, force: true });
-    } catch (error) {
-        if (fsErrorCode(error) === 'ENOENT') return;
-        throw mapFsError(error, input);
+/** A name in the same folder that list, watch and archive hide. */
+function temporarySibling(absolute: string): string {
+    return path.join(path.dirname(absolute), `.copy.${randomBytes(6).toString('hex')}.hive-tmp`);
+}
+
+/** Puts `next` in the place of `target`. When that fails, the old target is still there. */
+async function replaceEntry(next: string, target: string): Promise<void> {
+    const [nextInfo, targetInfo] = await Promise.all([lstat(next), lstat(target)]);
+    if (!nextInfo.isDirectory() && !targetInfo.isDirectory()) {
+        await rename(next, target);
+        return;
     }
+    // A folder cannot be renamed over. Move the old target aside, and back when
+    // the new one does not get its place.
+    const old = temporarySibling(target);
+    await rename(target, old);
+    try {
+        await rename(next, target);
+    } catch (error) {
+        await rename(old, target);
+        throw error;
+    }
+    await rm(old, { recursive: true, force: true }).catch(() => undefined);
 }
 
 async function assertParentDirectory(
@@ -466,6 +495,65 @@ async function exists(absolute: string): Promise<boolean> {
         return true;
     } catch (error) {
         if (fsErrorCode(error) === 'ENOENT') return false;
+        throw error;
+    }
+}
+
+/**
+ * True when both paths lead to the same entry, or one entry lies inside the
+ * other. The names alone do not tell: in a Windows folder a path in another
+ * letter case leads to the same file, and so does a path through a symlink.
+ */
+async function entriesOverlap(
+    workspace: Workspace,
+    source: string,
+    target: string,
+    input: string,
+): Promise<boolean> {
+    try {
+        const from = await entryId(source, lstat);
+        const to = await entryId(target, lstat);
+        if (from !== null && (await folderIds(workspace, target)).includes(from)) return true;
+        if (to === null) return false;
+        // `stat` follows a link: a copy of it must not replace the file it leads to.
+        if (to === from || to === (await entryId(source, stat))) return true;
+        return (await folderIds(workspace, source)).includes(to);
+    } catch (error) {
+        throw mapFsError(error, input);
+    }
+}
+
+/** Ids of the folders that hold `absolute`, up to the workspace root. */
+async function folderIds(workspace: Workspace, absolute: string): Promise<string[]> {
+    const ids: string[] = [];
+    let folder: string;
+    try {
+        folder = await realpath(path.dirname(absolute));
+    } catch (error) {
+        if (fsErrorCode(error) === 'ENOENT' || fsErrorCode(error) === 'ENOTDIR') return ids;
+        throw error;
+    }
+    while (folder !== workspace.root && workspace.contains(folder)) {
+        const id = await entryId(folder, lstat);
+        if (id !== null) ids.push(id);
+        folder = path.dirname(folder);
+    }
+    return ids;
+}
+
+async function isSameEntry(one: string, other: string): Promise<boolean> {
+    const id = await entryId(one, lstat);
+    return id !== null && id === (await entryId(other, lstat));
+}
+
+/** Null when nothing is there, or when the filesystem gives no inode numbers. */
+async function entryId(absolute: string, read: typeof lstat | typeof stat): Promise<string | null> {
+    try {
+        // Inode numbers of a Windows folder can be too large for a plain number.
+        const { dev, ino } = await read(absolute, { bigint: true });
+        return ino === 0n ? null : `${String(dev)}:${String(ino)}`;
+    } catch (error) {
+        if (fsErrorCode(error) === 'ENOENT' || fsErrorCode(error) === 'ENOTDIR') return null;
         throw error;
     }
 }

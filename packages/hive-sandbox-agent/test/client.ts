@@ -152,6 +152,8 @@ function asError(value: unknown): RpcErrorBody | undefined {
         data: {
             reason: typeof data.reason === 'string' ? data.reason : undefined,
             path: typeof data.path === 'string' ? data.path : undefined,
+            exitCode: typeof data.exitCode === 'number' ? data.exitCode : undefined,
+            output: typeof data.output === 'string' ? data.output : undefined,
         },
     };
 }
