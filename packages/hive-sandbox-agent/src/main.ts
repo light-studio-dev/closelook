@@ -1,7 +1,15 @@
 import { dlopen, FFIType } from 'bun:ffi';
+import { readFileSync } from 'node:fs';
 
 import { loadConfigFromEnv } from './config';
 import { startAgent } from './server';
+
+// The entrypoint sends the secret this way, because every process in the
+// container can read the environment that Docker gave to process 1.
+if (process.env.SANDBOX_SESSION_SECRET_STDIN === '1') {
+    process.env.SANDBOX_SESSION_SECRET = readFileSync(0, 'utf8').trim();
+}
+delete process.env.SANDBOX_SESSION_SECRET_STDIN;
 
 const loaded = loadConfigFromEnv();
 lockDownProcess();

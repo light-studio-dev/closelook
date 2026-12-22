@@ -34,10 +34,9 @@ if (-not (Test-Path -LiteralPath $ProjectDir -PathType Container)) {
 
 $ProjectDir = (Resolve-Path -LiteralPath $ProjectDir).Path
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
-# Docker parses --mount as CSV. Quote the whole src=... field so a comma or a
-# quote in the path stays inside that field.
-$srcField = '"' + (("src=$ProjectDir") -replace '"', '""') + '"'
-$MountSpec = "type=bind,$srcField,dst=/workspace"
+# Not --mount: it is parsed as CSV, so a comma in the path needs quotes around the
+# field, and Windows PowerShell 5.1 cannot pass quotes on inside an argument.
+$VolumeSpec = "${ProjectDir}:/workspace"
 
 docker container inspect $Name 1>$null 2>$null
 if ($LASTEXITCODE -eq 0) {
@@ -82,8 +81,7 @@ $runArgs = @(
     "--memory=2g",
     "--memory-swap=2g",
     "--security-opt", "no-new-privileges:true",
-    "--init",
-    "--mount", $MountSpec,
+    "--volume", $VolumeSpec,
     "-w", "/workspace",
     "-p", "127.0.0.1:${GatewayPort}:${GatewayPort}",
     "-e", "SANDBOX_GATEWAY_PORT=$GatewayPort",

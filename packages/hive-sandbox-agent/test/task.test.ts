@@ -1,7 +1,7 @@
+import { describe, expect, test } from 'bun:test';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { connect as connectTcp, createServer } from 'node:net';
 import path from 'node:path';
-import { describe, expect, test } from 'bun:test';
 
 import { AGENT_ERROR_CODE } from '@onlook/hive-sandbox-contract';
 
@@ -119,29 +119,56 @@ describe('dev task', () => {
         }
     }, 20_000);
 
-    test('skips install when node_modules exists and records a setup failure', async () => {
+    test('installs before every start, even when node_modules is there', async () => {
         await withWorkspace(async (dir) => {
             await mkdir(path.join(dir, 'node_modules'));
             await writeFile(path.join(dir, 'dev-server.ts'), DEV_SERVER);
-            const devPort = await freePort();
+            await withAgent(
+                dir,
+                async (agent, token) => {
+                    const client = await connect(agent.port, token);
+                    await waitState(client, 'running');
+                    await client.call('task.restart', { id: 'dev' });
+                    await waitState(client, 'running');
+                    const opened = asRecord((await client.call('task.open', { id: 'dev' })).result);
+                    expect(String(opened.output).split('INSTALL_RAN').length - 1).toBe(2);
+                    client.close();
+                },
+                {
+                    startDevTask: true,
+                    devPort: await freePort(),
+                    devCommand: 'exec bun ./dev-server.ts',
+                    setupCommand: 'echo INSTALL_RAN',
+                },
+            );
+        });
+    }, 15_000);
+
+    test('starts with the packages that are there when the install fails', async () => {
+        await withWorkspace(async (dir) => {
+            await mkdir(path.join(dir, 'node_modules'));
+            await writeFile(path.join(dir, 'dev-server.ts'), DEV_SERVER);
             await withAgent(
                 dir,
                 async (agent, token) => {
                     const client = await connect(agent.port, token);
                     await waitState(client, 'running');
                     const opened = asRecord((await client.call('task.open', { id: 'dev' })).result);
-                    expect(String(opened.output)).not.toContain('SHOULD_NOT');
-                    await client.call('task.stop', { id: 'dev' });
+                    expect(opened.output).toContain('NO_NETWORK');
+                    expect(opened.output).toContain('install failed');
                     client.close();
                 },
                 {
                     startDevTask: true,
-                    devPort,
+                    devPort: await freePort(),
                     devCommand: 'exec bun ./dev-server.ts',
-                    setupCommand: 'printf SHOULD_NOT\\n; exit 1',
+                    setupCommand: 'echo NO_NETWORK; exit 1',
                 },
             );
         });
+    }, 15_000);
+
+    test('a failed install without any packages is an error', async () => {
         await withWorkspace(async (dir) => {
             await withAgent(
                 dir,

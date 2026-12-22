@@ -101,8 +101,8 @@
 | `SANDBOX_SESSION_CLOCK_SKEW_SECONDS` | `30` | manager и агент | Допуск часов |
 | `SANDBOX_DEV_COMMAND` | `bun run dev` | агент | Команда задачи `dev` |
 | `SANDBOX_DEV_PORT` | `3000` | агент | Порт `next dev` внутри контейнера |
-| `SANDBOX_SETUP_COMMAND` | `bun install` | агент | Первичная установка |
-| `SANDBOX_SETUP_TIMEOUT_SECONDS` | `600` | агент | Предел `bun install` |
+| `SANDBOX_SETUP_COMMAND` | `bun install` | агент | Установка зависимостей перед каждым запуском `dev` |
+| `SANDBOX_SETUP_TIMEOUT_SECONDS` | `1800` | агент | Предел `bun install` |
 | `SANDBOX_WATCH_POLLING` | `true` | агент | Опрос bind mount |
 | `SANDBOX_WATCH_POLL_MS` | `1000` | агент | Интервал опроса |
 | `SANDBOX_CPUS` | `1` | manager | Лимит CPU |
@@ -273,7 +273,7 @@ starting|error → deleted     DELETE до перехода в running
 
 Внутренний файл состояния manager — деталь реализации T6. Наружу торчат только поля REST.
 
-Первый запуск агента: каталога `node_modules` нет → `SANDBOX_SETUP_COMMAND`, затем задача `dev`. Каталог есть → сразу `dev`. Ошибка установки переводит `dev.state` в `error`, лог остаётся в буфере задачи. Файл `.codesandbox/tasks.json` агент не читает.
+При каждом запуске и перезапуске задачи `dev` агент сначала выполняет `SANDBOX_SETUP_COMMAND`. Когда всё установлено, это доли секунды, зато чинится прерванная установка и `node_modules` из Windows с программами для другой системы. Ошибка установки переводит `dev.state` в `error`, если каталога `node_modules` нет. Если он есть, агент пишет об ошибке в лог и запускает `dev` с тем, что установлено. Лог остаётся в буфере задачи. Файл `.codesandbox/tasks.json` агент не читает.
 
 ## 9. REST manager
 
@@ -628,7 +628,7 @@ starting|error → deleted     DELETE до перехода в running
 
 `task.run`, `task.restart`, `task.stop` → `{ "ok": true }`. `restart` — то, что вызывает кнопка перезапуска dev-сервера.
 
-`task.setup` с `params: {}` выполняет `SANDBOX_SETUP_COMMAND` и ждёт конца. Result `{ output, exitCode }`. Ненулевой код здесь остаётся в result, а не в ошибке JSON-RPC: `Provider.setup` у CodeSandbox либо дожидается успеха, либо бросает. Провайдер бросает, если `exitCode !== 0`. Автозапуск при старте контейнера этот метод не заменяет: агент и так ставит зависимости, если нет `node_modules`.
+`task.setup` с `params: {}` выполняет `SANDBOX_SETUP_COMMAND` и ждёт конца. Result `{ output, exitCode }`. Ненулевой код здесь остаётся в result, а не в ошибке JSON-RPC: `Provider.setup` у CodeSandbox либо дожидается успеха, либо бросает. Провайдер бросает, если `exitCode !== 0`. Автозапуск при старте контейнера этот метод не заменяет: агент и так ставит зависимости перед каждым запуском `dev`.
 
 ### 10.5. Терминал
 
@@ -682,7 +682,7 @@ starting|error → deleted     DELETE до перехода в running
 | `gitStatus` | агент | `git.status` | `GitManager.getStatus` | mvp |
 | `createSession` | manager | `POST /start` | tRPC `sandbox.start`. Браузер получает `HiveSandboxSession` | mvp |
 | `initialize` | оба | сервер: `POST /start` (у CodeSandbox это `sandboxes.resume`); браузер: WebSocket | `createCodeProviderClient` | mvp |
-| `setup` | агент | `task.setup` | RPC вызывает только локальный импорт. На старте контейнера агент выполняет ту же команду сам, если нет `node_modules` | mvp |
+| `setup` | агент | `task.setup` | RPC вызывает только локальный импорт. Перед каждым запуском `dev` агент выполняет ту же команду сам | mvp |
 | `reload` | агент | `task.restart` для `dev` | вызовов нет. UI зовёт `getTask('dev').restart()` | mvp |
 | `reconnect` | локально в провайдере | нового RPC нет | `SessionManager.reconnect`. У CodeSandbox метод пустой | mvp |
 | `ping` | агент | `ping` | `Provider.ping` снаружи не вызывается. `SessionManager.ping` делает `runCommand('echo "ping"')` | mvp |
@@ -783,4 +783,4 @@ starting|error → deleted     DELETE до перехода в running
 2. **Закрытие сокета при `exp`.** Сейчас открытое соединение живёт после срока токена. До нескольких пользователей агент закрывает сокет, когда `exp` прошёл, и клиент берёт новый токен через `start`.
 3. **Проверка `exp - iat <= TTL`.** Помимо `exp` в будущем и `iat` не из будущего, агент отвергает токен, у которого срок длиннее `SANDBOX_SESSION_TTL_SECONDS` плюс допуск часов. Иначе секрет, оказавшийся у процесса в контейнере, подписывает токен на годы.
 4. **Отзыв токена.** `sleep`, `DELETE`, смена секрета и явный отзыв делают уже выпущенные токены недействительными, а не только дожидаются `exp`.
-5. **Секрет читается кодом проекта.** `SANDBOX_SESSION_SECRET` лежит в окружении контейнера. `next dev` и любой скрипт в `/workspace` могут его прочитать и подписать токен или отчёт активности. До других пользователей секрет нельзя оставлять доступным процессу проекта: отдельный пользователь агента без этого окружения, либо проверка токена не секретом из контейнера.
+5. **Агент и код проекта — один пользователь.** `SANDBOX_SESSION_SECRET` в окружении процессов уже не виден: точка входа передаёт его агенту через stdin, файлы агента принадлежат root, а стартует он вне `/workspace`, чтобы не подхватить `.env` и `bunfig.toml` проекта. Процессы `docker exec` получают окружение контейнера от Docker, поэтому секрет в них виден, пока они работают. И пользователь общий: код проекта может остановить агента и изменить файлы в домашнем каталоге, например `~/.bunfig.toml`, который Bun прочитает при следующем запуске. До других пользователей агенту нужен отдельный пользователь, либо проверка токена не секретом из контейнера.
