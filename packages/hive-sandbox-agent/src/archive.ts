@@ -14,6 +14,9 @@ import { AgentError, fsErrorCode } from './errors';
 import { isExcluded, isHiveTempName } from './paths';
 
 const BLOCK = 512;
+/** Size of the name and link name fields in a tar header. */
+const NAME_BYTES = 100;
+const TYPE_FLAG = { file: '0', symlink: '2', directory: '5', pax: 'x' } as const;
 /** Uncompressed file bytes. Keeps the temp tar and the agent well under the 2 GB container limit. */
 export const ARCHIVE_INPUT_LIMIT = 512 * 1024 * 1024;
 
@@ -26,6 +29,8 @@ interface TarEntry {
     size: number;
     linkname?: string;
 }
+
+type PaxEntry = Omit<TarEntry, 'kind'> & { kind: 'pax' };
 
 export interface BuiltArchive {
     gzip: Buffer;
@@ -241,15 +246,15 @@ async function writeTar(tarPath: string, entries: TarEntry[]): Promise<void> {
         for (const entry of entries) {
             if (entry.kind === 'directory') {
                 await write(
-                    header({ ...entry, archivePath: entry.archivePath.replace(/\/$/, '') + '/' }),
+                    headers({ ...entry, archivePath: entry.archivePath.replace(/\/$/, '') + '/' }),
                 );
                 continue;
             }
             if (entry.kind === 'symlink') {
-                await write(header(entry));
+                await write(headers(entry));
                 continue;
             }
-            await write(header(entry));
+            await write(headers(entry));
             await writeFileContents(entry, write);
             const padding = (BLOCK - (entry.size % BLOCK)) % BLOCK;
             if (padding > 0) await write(Buffer.alloc(padding));
@@ -332,27 +337,67 @@ function asBuffer(piece: unknown): Buffer {
     throw new AgentError('internal', 'Unexpected gzip chunk');
 }
 
-function header(entry: TarEntry): Buffer {
+/**
+ * The header of one entry. A name or link target that does not fit into it goes
+ * into a PAX header in front, which every current tar reads.
+ */
+function headers(entry: TarEntry): Buffer {
+    const records: string[] = [];
+    let { archivePath, linkname } = entry;
+    if (splitTarName(archivePath) === null) {
+        records.push(paxRecord('path', archivePath));
+        archivePath = fitting(archivePath);
+    }
+    if (linkname !== undefined && Buffer.byteLength(linkname) > NAME_BYTES) {
+        records.push(paxRecord('linkpath', linkname));
+        linkname = fitting(linkname);
+    }
+    const own = header({ ...entry, archivePath, linkname });
+    if (records.length === 0) return own;
+    const data = Buffer.from(records.join(''));
+    const pax = header({
+        ...entry,
+        kind: 'pax',
+        archivePath: 'PaxHeader',
+        linkname: undefined,
+        size: data.length,
+    });
+    const padding = Buffer.alloc((BLOCK - (data.length % BLOCK)) % BLOCK);
+    return Buffer.concat([pax, data, padding, own]);
+}
+
+/** `length key=value\n`, where the length counts the whole record with its own digits. */
+function paxRecord(key: string, value: string): string {
+    const rest = ` ${key}=${value}\n`;
+    const bytes = Buffer.byteLength(rest);
+    let length = bytes;
+    while (bytes + String(length).length !== length) length = bytes + String(length).length;
+    return `${String(length)}${rest}`;
+}
+
+/** The start of a long name. Only a reader without PAX support shows it. */
+function fitting(value: string): string {
+    let text = value;
+    while (Buffer.byteLength(text) > NAME_BYTES) text = text.slice(0, -1);
+    return text;
+}
+
+function header(entry: TarEntry | PaxEntry): Buffer {
     const buf = Buffer.alloc(BLOCK);
-    const { name, prefix } = splitTarName(
-        entry.kind === 'directory' ? `${entry.archivePath.replace(/\/$/, '')}/` : entry.archivePath,
-    );
-    writeField(buf, 0, 100, name);
+    const { name, prefix } = splitTarName(entry.archivePath) ?? {
+        name: fitting(entry.archivePath),
+        prefix: '',
+    };
+    writeField(buf, 0, NAME_BYTES, name);
     writeOctal(buf, 100, 8, entry.mode);
     writeOctal(buf, 108, 8, 0);
     writeOctal(buf, 116, 8, 0);
-    const size = entry.kind === 'file' ? entry.size : 0;
+    const size = entry.kind === 'file' || entry.kind === 'pax' ? entry.size : 0;
     writeOctal(buf, 124, 12, size);
     writeOctal(buf, 136, 12, Math.max(0, entry.mtimeSeconds));
     buf.fill(0x20, 148, 156);
-    const type = entry.kind === 'directory' ? '5' : entry.kind === 'symlink' ? '2' : '0';
-    buf.write(type, 156, 1, 'ascii');
-    if (entry.linkname !== undefined) {
-        if (Buffer.byteLength(entry.linkname) > 100) {
-            throw new AgentError('internal', 'Symlink target exceeds tar link name length');
-        }
-        writeField(buf, 157, 100, entry.linkname);
-    }
+    buf.write(TYPE_FLAG[entry.kind], 156, 1, 'ascii');
+    if (entry.linkname !== undefined) writeField(buf, 157, NAME_BYTES, entry.linkname);
     buf.write('ustar\0', 257, 6, 'ascii');
     buf.write('00', 263, 2, 'ascii');
     writeField(buf, 345, 155, prefix);
@@ -381,15 +426,16 @@ function writeOctal(buf: Buffer, offset: number, length: number, value: number):
     buf.write(`${digits}\0`, offset, length, 'ascii');
 }
 
-function splitTarName(archivePath: string): { name: string; prefix: string } {
-    if (Buffer.byteLength(archivePath) <= 100) return { name: archivePath, prefix: '' };
+/** Null when the name does not fit into the two fields of a tar header. */
+function splitTarName(archivePath: string): { name: string; prefix: string } | null {
+    if (Buffer.byteLength(archivePath) <= NAME_BYTES) return { name: archivePath, prefix: '' };
     const parts = archivePath.split('/');
     for (let i = parts.length - 1; i >= 1; i--) {
         const prefix = parts.slice(0, i).join('/');
         const name = parts.slice(i).join('/');
-        if (Buffer.byteLength(prefix) <= 155 && Buffer.byteLength(name) <= 100) {
+        if (Buffer.byteLength(prefix) <= 155 && Buffer.byteLength(name) <= NAME_BYTES) {
             return { name, prefix };
         }
     }
-    throw new AgentError('internal', `Archive path is too long: ${archivePath}`);
+    return null;
 }

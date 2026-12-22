@@ -1,8 +1,8 @@
+import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdir, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readlink, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { describe, expect, test } from 'bun:test';
 
 import { DEFAULT_ARCHIVE_EXCLUDES } from '@onlook/hive-sandbox-contract';
 
@@ -60,6 +60,31 @@ describe('fs archive', () => {
 
             const link = tarLink(gunzipSync(glued), 'link.txt');
             expect(link).toBe('keep.txt');
+        });
+    });
+
+    test('keeps names and link targets that do not fit into a tar header', async () => {
+        await withWorkspace(async (dir) => {
+            const folder = 'папка-с-очень-длинным-названием-для-картинок'.repeat(2);
+            const deep = path.join(folder, 'ещё-одна-папка', 'и-ещё-одна');
+            const picture = `${'ы'.repeat(60)}.png`;
+            const target = path.join(deep, picture);
+            await mkdir(path.join(dir, deep), { recursive: true });
+            await writeFile(path.join(dir, target), 'picture');
+            await writeFile(path.join(dir, picture), 'top');
+            await symlink(target, path.join(dir, 'link'));
+
+            const built = await buildArchive(await Workspace.open(dir), '', [], 1024);
+            await withWorkspace(async (out) => {
+                const file = path.join(out, 'project.tar.gz');
+                await writeFile(file, built.gzip);
+                const tar = Bun.spawn(['tar', '-xzf', file, '-C', out], { stderr: 'pipe' });
+                expect(await new Response(tar.stderr).text()).toBe('');
+                expect(await tar.exited).toBe(0);
+                expect(await readFile(path.join(out, target), 'utf8')).toBe('picture');
+                expect(await readFile(path.join(out, picture), 'utf8')).toBe('top');
+                expect(await readlink(path.join(out, 'link'))).toBe(target);
+            });
         });
     });
 });
