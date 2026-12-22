@@ -347,6 +347,7 @@ function readUpstream(
     fail: () => void,
 ): void {
     let header = Buffer.alloc(0);
+    let complete = false;
     const onData = (chunk: Buffer): void => {
         header = Buffer.concat([header, chunk]);
         const marker = header.indexOf('\r\n\r\n');
@@ -354,6 +355,7 @@ function readUpstream(
             if (header.length > 64 * 1024) fail();
             return;
         }
+        complete = true;
         socket.off('data', onData);
         const text = header.subarray(0, marker).toString('utf8');
         const rest = header.subarray(marker + 4);
@@ -368,7 +370,8 @@ function readUpstream(
     };
     socket.on('data', onData);
     socket.on('end', () => {
-        if (header.length === 0) fail();
+        // The dev server went away before, or in the middle of, the headers.
+        if (!complete) fail();
     });
 }
 

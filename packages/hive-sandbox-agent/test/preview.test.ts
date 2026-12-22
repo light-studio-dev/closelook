@@ -1,8 +1,8 @@
+import { describe, expect, test } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { connect as connectTcp, createServer } from 'node:net';
 import { gzipSync } from 'node:zlib';
-import { describe, expect, test } from 'bun:test';
 
 import { SANDBOX_ID, withAgent, withWorkspace } from './helpers';
 
@@ -526,6 +526,34 @@ describe('preview gateway', () => {
             dev.close();
         }
     }, 25_000);
+
+    test('answers 502 when the dev server ends in the middle of the headers', async () => {
+        const dev = createServer((socket) => {
+            socket.on('error', () => undefined);
+            socket.once('data', () => {
+                socket.end('HTTP/1.1 200 OK\r\nContent-Ty');
+            });
+        });
+        await new Promise<void>((resolve) => {
+            dev.listen(0, '127.0.0.1', resolve);
+        });
+        const address = dev.address();
+        const devPort = typeof address === 'object' && address !== null ? address.port : 0;
+        try {
+            await withWorkspace(async (dir) => {
+                await withAgent(
+                    dir,
+                    async (agent) => {
+                        const page = await httpExchange(agent.port, hostName(), '/');
+                        expect(page.status).toBe(502);
+                    },
+                    { previewHost: hostName(), devPort },
+                );
+            });
+        } finally {
+            dev.close();
+        }
+    });
 
     test('answers 502 until the dev port accepts a connection', async () => {
         const devPort = await closedPort();
