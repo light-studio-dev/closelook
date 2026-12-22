@@ -5,6 +5,7 @@ import { DevTask, requireDevId } from './dev-task';
 import { AgentError } from './errors';
 import { ExecHub } from './exec-hub';
 import { gitStatus } from './git-status';
+import { JobLimit } from './job-limit';
 import { registerFileMethods } from './methods';
 import { PtyHub } from './pty-hub';
 import {
@@ -16,11 +17,14 @@ import {
 } from './rpc';
 
 const MAX_DIMENSION = 1000;
+/** `exec.run` and `git.status` that run at once. More of them wait for their turn. */
+const MAX_COMMANDS = 16;
 
 export class SandboxRuntime {
     readonly exec: ExecHub;
     readonly task: DevTask;
     readonly pty: PtyHub;
+    private readonly commands = new JobLimit(MAX_COMMANDS);
 
     constructor(
         private readonly workspace: Workspace,
@@ -32,14 +36,17 @@ export class SandboxRuntime {
     }
 
     bind(router: RpcRouter): void {
-        router.register('exec.run', async (params) => {
-            const record = requireObject(params);
-            return this.exec.run(
-                requiredCommand(record),
-                optionalString(record, 'cwd'),
-                readTimeout(record, this.config.execTimeoutMs),
-            );
-        });
+        router.register(
+            'exec.run',
+            async (params) => {
+                const record = requireObject(params);
+                const command = requiredCommand(record);
+                const cwd = optionalString(record, 'cwd');
+                const timeoutMs = readTimeout(record, this.config.execTimeoutMs);
+                return this.commands.run(() => this.exec.run(command, cwd, timeoutMs));
+            },
+            { slow: true },
+        );
         router.register('exec.spawn', async (params, ctx) => {
             const record = requireObject(params);
             return this.exec.spawn(
@@ -75,21 +82,29 @@ export class SandboxRuntime {
             requireDevId(requiredString(requireObject(params), 'id'));
             return this.task.run();
         });
-        router.register('task.restart', async (params) => {
-            requireDevId(requiredString(requireObject(params), 'id'));
-            return this.task.restart();
-        });
+        router.register(
+            'task.restart',
+            async (params) => {
+                requireDevId(requiredString(requireObject(params), 'id'));
+                return this.task.restart();
+            },
+            { slow: true },
+        );
         router.register('task.stop', async (params) => {
             requireDevId(requiredString(requireObject(params), 'id'));
             return this.task.stop();
         });
-        router.register('task.setup', async (params) => {
-            requireObject(params);
-            return this.task.setup();
-        });
-        router.register('pty.create', (params) => {
+        router.register(
+            'task.setup',
+            async (params) => {
+                requireObject(params);
+                return this.task.setup();
+            },
+            { slow: true },
+        );
+        router.register('pty.create', (params, ctx) => {
             const size = readSize(requireObject(params), false);
-            return Promise.resolve(this.pty.create(size.cols, size.rows));
+            return Promise.resolve(this.pty.create(ctx.socketId, size.cols, size.rows));
         });
         router.register('pty.open', async (params, ctx) => {
             const record = requireObject(params);
@@ -142,10 +157,16 @@ export class SandboxRuntime {
         router.register('pty.kill', async (params) => {
             return this.pty.kill(requiredString(requireObject(params), 'id'));
         });
-        router.register('git.status', async (params) => {
-            requireObject(params);
-            return gitStatus(this.workspace, this.config.execTimeoutMs);
-        });
+        router.register(
+            'git.status',
+            async (params) => {
+                requireObject(params);
+                return this.commands.run(() =>
+                    gitStatus(this.workspace, this.config.execTimeoutMs),
+                );
+            },
+            { slow: true },
+        );
     }
 
     detach(socketId: string): void {
@@ -159,6 +180,7 @@ export class SandboxRuntime {
     }
 
     async shutdown(): Promise<void> {
+        this.commands.clear();
         await Promise.all([this.task.shutdown(), this.exec.stop(), this.pty.stop()]);
     }
 }

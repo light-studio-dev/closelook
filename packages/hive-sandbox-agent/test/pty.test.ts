@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { readdir } from 'node:fs/promises';
 
 import { AGENT_ERROR_CODE } from '@onlook/hive-sandbox-contract';
 
@@ -130,12 +131,120 @@ describe('terminal', () => {
             });
         });
     }, 15_000);
+
+    test('a new terminal takes the place of one that nobody uses any more', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                // Each page load of the editor opens a terminal and never closes it.
+                const refused: number[] = [];
+                for (let load = 1; load <= 12; load += 1) {
+                    const client = await connect(agent.port, token);
+                    const created = await client.call('pty.create', {});
+                    if (created.error !== undefined) refused.push(load);
+                    else await client.call('pty.open', { id: asRecord(created.result).id });
+                    client.close();
+                }
+                expect(refused).toEqual([]);
+            });
+        });
+    }, 15_000);
+
+    test('gives up the terminal that was left first, but none that is open', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const first = await connect(agent.port, token);
+                const ids: unknown[] = [];
+                for (let index = 0; index < 8; index += 1) {
+                    ids.push(asRecord((await first.call('pty.create', {})).result).id);
+                }
+                first.close();
+
+                const second = await connect(agent.port, token);
+                expect((await second.call('pty.open', { id: ids[0] })).error).toBeUndefined();
+                const start = Date.now();
+                let created = await second.call('pty.create', {});
+                // The agent may not have seen the first connection close yet.
+                while (created.error !== undefined && Date.now() - start < 3000) {
+                    created = await second.call('pty.create', {});
+                }
+                expect(created.error).toBeUndefined();
+                expect((await second.call('pty.open', { id: ids[0] })).error).toBeUndefined();
+                const gone = await second.call('pty.open', { id: ids[1] });
+                expectError(gone, AGENT_ERROR_CODE.notFound, 'not_found');
+                expect((await second.call('pty.open', { id: ids[2] })).error).toBeUndefined();
+                second.close();
+            });
+        });
+    }, 15_000);
+
+    test('a terminal asked for just before the connection closed keeps no place', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                let answered = 0;
+                for (let load = 0; load < 8; load += 1) {
+                    const client = await connect(agent.port, token);
+                    // The saves keep the terminal waiting until the connection is gone.
+                    const saves = Array.from({ length: 100 }, (_, index) =>
+                        client.call(
+                            'fs.write',
+                            {
+                                path: `${String(load)}-${String(index)}`,
+                                type: 'text',
+                                content: 'x',
+                            },
+                            500,
+                        ),
+                    );
+                    const created = client.call('pty.create', {}, 500).then(() => {
+                        answered += 1;
+                    });
+                    void Promise.allSettled([...saves, created]);
+                    await saves[0];
+                    client.close();
+                }
+                const start = Date.now();
+                while ((await readdir(dir)).length < 800 && Date.now() - start < 5000) {
+                    await pause(20);
+                }
+                await pause(100);
+                expect(answered).toBe(0);
+                const client = await connect(agent.port, token);
+                expect((await client.call('pty.create', {})).error).toBeUndefined();
+                client.close();
+            });
+        });
+    }, 15_000);
+
+    test('a terminal survives a lost connection', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const first = await connect(agent.port, token);
+                const id = asRecord((await first.call('pty.create', {})).result).id;
+                await first.call('pty.open', { id });
+                await first.call('pty.write', { id, data: 'KEPT=yes; echo set-$KEPT\n' });
+                await waitFor(first, id, 'set-yes');
+                first.close();
+
+                const second = await connect(agent.port, token);
+                expect((await second.call('pty.open', { id })).error).toBeUndefined();
+                await second.call('pty.write', { id, data: 'echo still-$KEPT\n' });
+                await waitFor(second, id, 'still-yes');
+                second.close();
+            });
+        });
+    }, 15_000);
 });
 
 function connect(port: number, token: string): Promise<AgentClient> {
     return AgentClient.connect(
         `ws://127.0.0.1:${String(port)}/_agent?token=${encodeURIComponent(token)}`,
     );
+}
+
+function pause(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+        setTimeout(resolve, ms);
+    });
 }
 
 function textOf(client: AgentClient, id: unknown): string {

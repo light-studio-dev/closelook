@@ -7,6 +7,10 @@ export interface Subscription {
 export class Subscribers {
     private readonly items: Subscription[] = [];
 
+    get empty(): boolean {
+        return this.items.length === 0;
+    }
+
     add(sub: Subscription): void {
         const index = this.items.findIndex((item) => item.socketId === sub.socketId);
         if (index >= 0) this.items.splice(index, 1, sub);

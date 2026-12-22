@@ -37,32 +37,52 @@ type ParsedFrame =
     | { ok: true; id: string; method: string; params: unknown }
     | { ok: false; id: string | null; error: AgentErrorObject };
 
-export class RpcRouter {
-    private readonly handlers = new Map<string, MethodHandler>();
+export interface MethodOptions {
+    /** The method can take long. Requests after it start without waiting for its end. */
+    slow?: boolean;
+}
 
-    register(method: string, handler: MethodHandler): void {
-        this.handlers.set(method, handler);
+export interface StartedRequest {
+    slow: boolean;
+    reply: Promise<OutboundMessage>;
+}
+
+export class RpcRouter {
+    private readonly methods = new Map<string, { handler: MethodHandler; slow: boolean }>();
+
+    register(method: string, handler: MethodHandler, options: MethodOptions = {}): void {
+        this.methods.set(method, { handler, slow: options.slow ?? false });
     }
 
-    async handle(raw: string, ctx: Omit<MethodContext, 'requestId'>): Promise<OutboundMessage> {
+    start(raw: string, ctx: Omit<MethodContext, 'requestId'>): StartedRequest {
         const parsed = parseRequestFrame(raw);
-        if (!parsed.ok) {
-            return { jsonrpc: JSONRPC_VERSION, id: parsed.id, error: parsed.error };
+        if (!parsed.ok) return answered(parsed.id, parsed.error);
+        const method = this.methods.get(parsed.method);
+        if (method === undefined) {
+            return answered(parsed.id, {
+                code: AGENT_ERROR_CODE.methodNotFound,
+                message: 'Method not found',
+            });
         }
-        const handler = this.handlers.get(parsed.method);
-        if (handler === undefined) {
-            return {
-                jsonrpc: JSONRPC_VERSION,
-                id: parsed.id,
-                error: { code: AGENT_ERROR_CODE.methodNotFound, message: 'Method not found' },
-            };
-        }
-        try {
-            const result = await handler(parsed.params, { ...ctx, requestId: parsed.id });
-            return { jsonrpc: JSONRPC_VERSION, id: parsed.id, result };
-        } catch (error) {
-            return { jsonrpc: JSONRPC_VERSION, id: parsed.id, error: errorObject(error) };
-        }
+        const context = { ...ctx, requestId: parsed.id };
+        return { slow: method.slow, reply: runMethod(method.handler, parsed.params, context) };
+    }
+}
+
+function answered(id: string | null, error: AgentErrorObject): StartedRequest {
+    return { slow: false, reply: Promise.resolve({ jsonrpc: JSONRPC_VERSION, id, error }) };
+}
+
+async function runMethod(
+    handler: MethodHandler,
+    params: unknown,
+    ctx: MethodContext,
+): Promise<OutboundMessage> {
+    try {
+        const result = await handler(params, ctx);
+        return { jsonrpc: JSONRPC_VERSION, id: ctx.requestId, result };
+    } catch (error) {
+        return { jsonrpc: JSONRPC_VERSION, id: ctx.requestId, error: errorObject(error) };
     }
 }
 
