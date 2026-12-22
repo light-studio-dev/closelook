@@ -563,7 +563,7 @@ starting|error → deleted     DELETE до перехода в running
 
 `fs.rename` — `{ oldPath, newPath }`. Цель уже есть — `already_exists`. Можно переносить между каталогами внутри проекта.
 
-`fs.copy` — `{ sourcePath, targetPath, recursive?, overwrite? }`. Источник-каталог без `recursive: true` даёт `conflict`. `overwrite` по умолчанию `false`.
+`fs.copy` — `{ sourcePath, targetPath, recursive?, overwrite? }`. Источник-каталог без `recursive: true` даёт `conflict`. `overwrite` по умолчанию `false`. Если цель — сам источник под другим именем, каталог, в котором он лежит, или место внутри него, ответ — `conflict`; в папке Windows другое имя — это и другой регистр букв. С `overwrite: true` старая цель остаётся на месте, пока копия не готова.
 
 `fs.remove` — `{ path, recursive? }`. Нет пути — успех `{ "ok": true }` (sync engine удаляет то, чего уже может не быть). Непустой каталог без `recursive: true` — `conflict`.
 
