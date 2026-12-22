@@ -150,7 +150,8 @@ interface LiveWatch {
     excludes: string[];
     snapshot: Map<string, Snap>;
     timer: ReturnType<typeof setInterval> | null;
-    native: FSWatcher | null;
+    /** By absolute path. The watcher is null when the folder could not be watched. */
+    native: Map<string, { inode: string; watcher: FSWatcher | null }>;
     scanning: boolean;
     queued: boolean;
     onEvent: (event: FsWatchEventParams) => void | Promise<void>;
@@ -205,7 +206,7 @@ export class WatchHub {
             excludes: effectiveExcludes,
             snapshot,
             timer: null,
-            native: null,
+            native: new Map(),
             scanning: false,
             queued: false,
             onEvent,
@@ -216,7 +217,7 @@ export class WatchHub {
                 void this.scan(live);
             }, this.options.pollMs);
         }
-        if (this.options.native) this.attachNative(live, info.isDirectory());
+        if (this.watchFolders(live)) this.schedule(live);
         return id;
     }
 
@@ -242,21 +243,49 @@ export class WatchHub {
         this.watches.clear();
     }
 
-    private attachNative(live: LiveWatch, directory: boolean): void {
+    /**
+     * One watch per folder of the snapshot. A single recursive watch would walk
+     * node_modules too. In a folder mounted from Windows that blocks every other
+     * file request for seconds.
+     * Returns true when a folder was added: files can have appeared in it before
+     * its watch began, so the caller scans again.
+     * Bun 1.3.1 gives no events for a folder that is removed and then created again
+     * under the same path. Changes in it are seen by polling only.
+     */
+    private watchFolders(live: LiveWatch): boolean {
+        if (!this.options.native) return false;
+        const folders = new Map([[live.rootAbsolute, '']]);
+        if (live.recursive) {
+            for (const [relative, snap] of live.snapshot) {
+                if (snap.kind !== 'directory') continue;
+                folders.set(path.join(this.options.workspace.root, relative), inodeKey(snap));
+            }
+        }
+        for (const [absolute, { inode, watcher }] of live.native) {
+            if (folders.get(absolute) === inode) continue;
+            watcher?.close();
+            live.native.delete(absolute);
+        }
+        let added = false;
+        for (const [absolute, inode] of folders) {
+            if (live.native.has(absolute)) continue;
+            live.native.set(absolute, { inode, watcher: this.watchFolder(live, absolute) });
+            added = true;
+        }
+        return added;
+    }
+
+    private watchFolder(live: LiveWatch, absolute: string): FSWatcher | null {
         try {
-            live.native = fsWatch(
-                live.rootAbsolute,
-                { recursive: directory && live.recursive },
-                () => {
-                    this.schedule(live);
-                },
-            );
-            live.native.on('error', () => {
-                live.native?.close();
-                live.native = null;
+            const watcher = fsWatch(absolute, () => {
+                this.schedule(live);
             });
+            watcher.on('error', () => {
+                watcher.close();
+            });
+            return watcher;
         } catch {
-            live.native = null;
+            return null;
         }
     }
 
@@ -286,6 +315,7 @@ export class WatchHub {
             );
             live.snapshot = next;
             if (!this.watches.has(live.id)) return;
+            if (this.watchFolders(live)) live.queued = true;
             for (const event of events) await live.onEvent(event);
         } catch (error) {
             console.error('hive-sandbox-agent: watch scan failed', error);
@@ -296,7 +326,7 @@ export class WatchHub {
                 live.queued = false;
                 // A scan that already outlasted the interval should not start
                 // another one immediately; the timer will fire again.
-                if (elapsed < this.options.pollMs) void this.scan(live);
+                if (!this.options.polling || elapsed < this.options.pollMs) void this.scan(live);
             }
         }
     }
@@ -304,8 +334,8 @@ export class WatchHub {
     private dispose(live: LiveWatch): void {
         if (live.timer !== null) clearInterval(live.timer);
         live.timer = null;
-        live.native?.close();
-        live.native = null;
+        for (const { watcher } of live.native.values()) watcher?.close();
+        live.native.clear();
     }
 }
 

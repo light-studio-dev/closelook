@@ -300,43 +300,31 @@ async function checkHmr(agent: WebSocket, pageSource: string): Promise<void> {
         });
     });
     await opened;
-    let frames = 0;
-    socket.addEventListener('message', () => {
-        frames += 1;
+    const frames: string[] = [];
+    socket.addEventListener('message', (event) => {
+        frames.push(String(event.data).slice(0, 200));
     });
-    await new Promise((resolve) => {
-        setTimeout(resolve, 500);
+    socket.addEventListener('close', (event) => {
+        frames.push(`closed with code ${String(event.code)}`);
     });
-    const baseline = frames;
-    const message = new Promise<void>((resolve, reject) => {
-        const handles: {
-            poll?: ReturnType<typeof setInterval>;
-            timer?: ReturnType<typeof setTimeout>;
-        } = {};
-        handles.poll = setInterval(() => {
-            if (frames <= baseline) return;
-            if (handles.poll !== undefined) clearInterval(handles.poll);
-            if (handles.timer !== undefined) clearTimeout(handles.timer);
-            resolve();
-        }, 50);
-        handles.timer = setTimeout(() => {
-            if (handles.poll !== undefined) clearInterval(handles.poll);
-            reject(new Error('HMR websocket stayed silent after a file edit'));
-        }, 20000);
+    await sleep(500);
+    const baseline = frames.length;
+    const edited = await rpc(agent, 'fs.write', {
+        path: 'app/page.tsx',
+        type: 'text',
+        content: `${pageSource}\n// hmr smoke ${String(Date.now())}\n`,
     });
-    agent.send(
-        JSON.stringify({
-            jsonrpc: '2.0',
-            id: 'hmr-write',
-            method: 'fs.write',
-            params: {
-                path: 'app/page.tsx',
-                type: 'text',
-                content: `${pageSource}\n// hmr smoke ${String(Date.now())}\n`,
-            },
-        }),
-    );
-    await message;
+    if (!asRecord(edited.result).ok) throw new Error(`edit failed: ${JSON.stringify(edited)}`);
+    const start = Date.now();
+    while (!frames.slice(baseline).some((frame) => frame.includes('"built"'))) {
+        if (Date.now() - start > 20000) {
+            const task = asRecord((await rpc(agent, 'task.open', { id: 'dev' })).result);
+            throw new Error(
+                `no live refresh after a file edit\nmessages: ${JSON.stringify(frames)}\nlog: ${String(task.output)}`,
+            );
+        }
+        await sleep(50);
+    }
     socket.close();
 }
 
@@ -352,6 +340,12 @@ async function waitForPort(): Promise<void> {
             setTimeout(resolve, 200);
         });
     }
+}
+
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+        setTimeout(resolve, ms);
+    });
 }
 
 async function commandOk(cmd: string, args: string[]): Promise<boolean> {

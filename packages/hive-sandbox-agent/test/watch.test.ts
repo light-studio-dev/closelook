@@ -1,6 +1,6 @@
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
-import path from 'node:path';
 import { describe, expect, test } from 'bun:test';
+import { mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 
 import type { Snap } from '../src/watch';
 import { Workspace } from '../src/paths';
@@ -166,6 +166,71 @@ describe('polling watch', () => {
         });
     });
 });
+
+describe('native watch', () => {
+    test('does not watch the folders it hides', async () => {
+        await withWorkspace(async (dir) => {
+            const shown = path.join(dir, 'app', 'about');
+            const hidden = path.join(dir, 'node_modules', 'pkg', 'dist');
+            await mkdir(shown, { recursive: true });
+            await mkdir(hidden, { recursive: true });
+            const hub = new WatchHub({
+                workspace: await Workspace.open(dir),
+                polling: false,
+                pollMs: 1000,
+                native: true,
+            });
+            try {
+                await hub.add('s1', '.', true, [], () => undefined);
+                await Bun.sleep(300);
+                const watched = await watchedInodes();
+                expect(watched.has((await stat(shown)).ino)).toBe(true);
+                expect(watched.has((await stat(hidden)).ino)).toBe(false);
+            } finally {
+                hub.closeAll();
+            }
+        });
+    });
+
+    test('follows folders that are created later', async () => {
+        await withWorkspace(async (dir) => {
+            const hub = new WatchHub({
+                workspace: await Workspace.open(dir),
+                polling: false,
+                pollMs: 1000,
+                native: true,
+            });
+            const events: { type: string; paths: string[] }[] = [];
+            const folder = path.join(dir, 'lib', 'deep');
+            try {
+                await hub.add('s1', '.', true, [], (event) => {
+                    events.push({ type: event.type, paths: [...event.paths] });
+                });
+                await mkdir(folder, { recursive: true });
+                await writeFile(path.join(folder, 'a.txt'), '');
+                await waitFor(events, 'add', 'lib/deep/a.txt', 2000);
+                await writeFile(path.join(folder, 'a.txt'), 'changed');
+                await waitFor(events, 'change', 'lib/deep/a.txt', 2000);
+                await rm(path.join(dir, 'lib'), { recursive: true });
+                await waitFor(events, 'remove', 'lib', 2000);
+            } finally {
+                hub.closeAll();
+            }
+        });
+    });
+});
+
+/** Inodes of everything this process watches through inotify. */
+async function watchedInodes(): Promise<Set<number>> {
+    const found = new Set<number>();
+    for (const fd of await readdir('/proc/self/fdinfo')) {
+        const info = await readFile(`/proc/self/fdinfo/${fd}`, 'utf8').catch(() => '');
+        for (const match of info.matchAll(/^inotify .*?ino:([0-9a-f]+)/gm)) {
+            found.add(parseInt(match[1] ?? '', 16));
+        }
+    }
+    return found;
+}
 
 async function waitFor(
     events: { type: string; paths: string[] }[],
