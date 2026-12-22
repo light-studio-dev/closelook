@@ -1,0 +1,13 @@
+@import "tailwindcss";
+
+@source "../components";
+
+@theme {
+    --font-sans: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    --color-paper: #f6f1e8;
+    --color-ink: #1c1917;
+    --color-card: #fffdf8;
+    --color-line: #e7e0d4;
+    --color-copper: #9a3412;
+    --color-copper-deep: #7c2d12;
+}
