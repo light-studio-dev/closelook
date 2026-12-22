@@ -1,6 +1,6 @@
+import { describe, expect, test } from 'bun:test';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { describe, expect, test } from 'bun:test';
 
 import { AGENT_ERROR_CODE } from '@onlook/hive-sandbox-contract';
 
@@ -33,6 +33,81 @@ describe('commands', () => {
             });
         });
     });
+
+    test('a slow command does not hold up the requests after it', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(
+                dir,
+                async (agent, token) => {
+                    const client = await connect(agent.port, token);
+                    // The hook makes `git status` take a second.
+                    await client.call('exec.run', {
+                        command: 'git init -q && git config core.fsmonitor "sleep 1; :"',
+                    });
+                    const slowRequests: [string, unknown][] = [
+                        ['exec.run', { command: 'sleep 1' }],
+                        ['git.status', {}],
+                        ['task.setup', {}],
+                        ['task.restart', { id: 'dev' }],
+                    ];
+                    for (const [method, params] of slowRequests) {
+                        let finished = false;
+                        const slow = client.call(method, params).finally(() => {
+                            finished = true;
+                        });
+                        const saved = await client.call('fs.write', {
+                            path: 'a.txt',
+                            type: 'text',
+                            content: method,
+                        });
+                        expect(saved.result).toEqual({ ok: true });
+                        expect(`${method} finished first: ${String(finished)}`).toBe(
+                            `${method} finished first: false`,
+                        );
+                        expect((await slow).error).toBeUndefined();
+                    }
+                    client.close();
+                },
+                { setupCommand: 'sleep 1', devCommand: 'sleep 5' },
+            );
+        });
+    }, 15_000);
+
+    test('a command sees every save that was sent before it', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const client = await connect(agent.port, token);
+                for (let index = 0; index < 50; index += 1) {
+                    void client.call('fs.write', {
+                        path: `file-${String(index)}`,
+                        type: 'text',
+                        content: 'x',
+                    });
+                }
+                const listed = await client.call('exec.run', { command: 'ls | wc -l' });
+                expect(String(asRecord(listed.result).output).trim()).toBe('50');
+                client.close();
+            });
+        });
+    });
+
+    test('runs up to 16 commands at once and finishes the rest after them', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const client = await connect(agent.port, token);
+                // Each command reports how many are running together with it.
+                const command = 'mkdir "run.$$"; ls -d run.* | wc -l; sleep 0.2; rmdir "run.$$"';
+                const replies = await Promise.all(
+                    Array.from({ length: 24 }, () => client.call('exec.run', { command }, 15_000)),
+                );
+                const together = replies.map((reply) => Number(asRecord(reply.result).output));
+                expect(together.filter((count) => count > 0).length).toBe(24);
+                expect(Math.max(...together)).toBeGreaterThan(1);
+                expect(Math.max(...together)).toBeLessThanOrEqual(16);
+                client.close();
+            });
+        });
+    }, 20_000);
 
     test('strips SANDBOX_SESSION_SECRET and times out with exit 124', async () => {
         const previous = process.env.SANDBOX_SESSION_SECRET;

@@ -198,30 +198,35 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                     return;
                 }
                 state.queuedBytes += cost;
-                const done = state.queue.then(async () => {
-                    try {
-                        const response = await router.handle(message, {
-                            workspace,
-                            watches,
-                            socketId: state.id,
-                            config,
-                            notify: async (method, params) => {
-                                await sendFrame(ws, state, {
-                                    jsonrpc: JSONRPC_VERSION,
-                                    method,
-                                    params,
-                                });
-                            },
-                        });
-                        await sendFrame(ws, state, response);
-                    } finally {
-                        state.queuedBytes -= cost;
-                    }
-                });
-                state.queue = done.then(
-                    () => undefined,
-                    () => undefined,
+                const started = state.queue.then(() =>
+                    router.start(message, {
+                        workspace,
+                        watches,
+                        socketId: state.id,
+                        config,
+                        notify: async (method, params) => {
+                            await sendFrame(ws, state, {
+                                jsonrpc: JSONRPC_VERSION,
+                                method,
+                                params,
+                            });
+                        },
+                    }),
                 );
+                const done = started
+                    .then(({ reply }) => reply)
+                    .then((response) => sendFrame(ws, state, response))
+                    .finally(() => {
+                        state.queuedBytes -= cost;
+                    });
+                // Requests start in the order they came. The next one waits until
+                // this one is done, unless this one can take long.
+                state.queue = started
+                    .then(({ slow }) => (slow ? undefined : done))
+                    .then(
+                        () => undefined,
+                        () => undefined,
+                    );
                 try {
                     await done;
                 } catch (error) {
