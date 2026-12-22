@@ -433,6 +433,8 @@ function splitTarName(archivePath: string): { name: string; prefix: string } | n
     for (let i = parts.length - 1; i >= 1; i--) {
         const prefix = parts.slice(0, i).join('/');
         const name = parts.slice(i).join('/');
+        // The name of a folder ends in a slash. Some readers refuse an empty name.
+        if (name === '') continue;
         if (Buffer.byteLength(prefix) <= 155 && Buffer.byteLength(name) <= NAME_BYTES) {
             return { name, prefix };
         }

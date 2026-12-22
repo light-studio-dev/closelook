@@ -70,16 +70,21 @@ export class ActivityReporter {
         this.stopped = true;
         if (this.timer !== null) clearInterval(this.timer);
         this.timer = null;
+        this.clearRetry();
+    }
+
+    private clearRetry(): void {
         if (this.retry !== null) clearTimeout(this.retry);
         this.retry = null;
     }
 
     /** One after another, so the manager gets the reports in order. */
     private report(activeConnections: number): void {
-        if (this.retry !== null) clearTimeout(this.retry);
-        this.retry = null;
+        this.clearRetry();
         this.queue = this.queue.then(async () => {
             const accepted = await this.send(activeConnections);
+            // An earlier report may have set one while this one was waiting.
+            this.clearRetry();
             if (accepted || this.stopped || activeConnections > 0 || this.connections > 0) return;
             this.retry = setTimeout(() => {
                 this.report(0);

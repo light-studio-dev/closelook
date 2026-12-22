@@ -89,6 +89,15 @@ describe('fs archive', () => {
     });
 });
 
+test('gives every folder in the archive a name field that is not empty', async () => {
+    await withWorkspace(async (dir) => {
+        await mkdir(path.join(dir, 'f'.repeat(130)));
+        const built = await buildArchive(await Workspace.open(dir), '', [], 1024);
+        const header = gunzipSync(built.gzip).subarray(0, 512);
+        expect(field(header, 0, 100)).not.toBe('');
+    });
+});
+
 function tarNames(tar: Buffer): string[] {
     return readTar(tar).map((entry) => entry.name);
 }

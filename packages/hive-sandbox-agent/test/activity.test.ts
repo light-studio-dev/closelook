@@ -38,6 +38,21 @@ describe('activity reports', () => {
         reporter.stop();
     });
 
+    test('a report that got through ends the repeating of an older one', async () => {
+        const seen: number[] = [];
+        const reporter = reportTo((count) => {
+            seen.push(count);
+            return seen.length === 1 ? 503 : 200;
+        });
+        reporter.note(0);
+        reporter.note(1);
+        reporter.note(0);
+        await waitFor(() => seen.length >= 3);
+        await pause(100);
+        expect(seen).toEqual([0, 1, 0]);
+        reporter.stop();
+    });
+
     test('sends the reports in order, even when one takes long', async () => {
         const seen: number[] = [];
         const reporter = reportTo(async (count) => {
