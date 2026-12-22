@@ -44,7 +44,7 @@ interface AcceptedSocket {
     id: string;
     queue: Promise<void>;
     sendQueue: Promise<void>;
-    queueDepth: number;
+    queuedBytes: number;
     counted: boolean;
     closed: boolean;
     drain: (() => void) | null;
@@ -52,7 +52,8 @@ interface AcceptedSocket {
 
 /** Bun drops websocket frames once about 16 MB is buffered. Stay far below that. */
 const SEND_HIGH_WATER = 1024 * 1024;
-const MAX_QUEUED_REQUESTS = 16;
+/** Memory a waiting request takes besides its text, so many tiny ones are bounded too. */
+const QUEUED_REQUEST_OVERHEAD = 1024;
 
 type SocketData = RejectedSocket | AcceptedSocket | PreviewSocketData;
 
@@ -175,11 +176,17 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                     });
                     return;
                 }
-                if (Buffer.byteLength(message, 'utf8') > config.maxMessageBytes) {
+                const size = Buffer.byteLength(message, 'utf8');
+                if (size > config.maxMessageBytes) {
                     ws.close(1009, 'Message too big');
                     return;
                 }
-                if (state.queueDepth >= MAX_QUEUED_REQUESTS) {
+                // The editor sends every file of a project at once, so the limit
+                // is on memory, not on the number of requests. There is room for
+                // two messages of the largest size.
+                const cost = size + QUEUED_REQUEST_OVERHEAD;
+                const room = 2 * (config.maxMessageBytes + QUEUED_REQUEST_OVERHEAD);
+                if (state.queuedBytes + cost > room) {
                     await sendFrame(ws, state, {
                         jsonrpc: JSONRPC_VERSION,
                         id: requestId(message),
@@ -191,7 +198,7 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                     });
                     return;
                 }
-                state.queueDepth += 1;
+                state.queuedBytes += cost;
                 const done = state.queue.then(async () => {
                     try {
                         const response = await router.handle(message, {
@@ -209,7 +216,7 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                         });
                         await sendFrame(ws, state, response);
                     } finally {
-                        state.queueDepth -= 1;
+                        state.queuedBytes -= cost;
                     }
                 });
                 state.queue = done.then(
@@ -308,7 +315,7 @@ function authenticate(
         id: nextSocketId(),
         queue: Promise.resolve(),
         sendQueue: Promise.resolve(),
-        queueDepth: 0,
+        queuedBytes: 0,
         counted: false,
         closed: false,
         drain: null,

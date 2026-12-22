@@ -495,6 +495,8 @@ starting|error → deleted     DELETE до перехода в running
 
 Неизвестный метод — `-32601`. Метод разобран, но params не сходятся — `-32602` и `data.reason: "invalid_params"`. Кадр больше `SANDBOX_MAX_MESSAGE_BYTES` закрывает сокет кодом `1009`, без ответа JSON-RPC.
 
+Запросы одного соединения агент выполняет по очереди, и клиент может слать их, не дожидаясь ответов. Когда ожидающие запросы занимают больше двух `SANDBOX_MAX_MESSAGE_BYTES` (64 МиБ по умолчанию), новый запрос получает `-32603` с текстом `Too many queued requests`. Клиент повторяет его после ответов на предыдущие.
+
 Коды:
 
 | `error.code` | `data.reason` | Смысл |
@@ -562,7 +564,7 @@ starting|error → deleted     DELETE до перехода в running
 
 `fs.rename` — `{ oldPath, newPath }`. Цель уже есть — `already_exists`. Можно переносить между каталогами внутри проекта.
 
-`fs.copy` — `{ sourcePath, targetPath, recursive?, overwrite? }`. Источник-каталог без `recursive: true` даёт `conflict`. `overwrite` по умолчанию `false`.
+`fs.copy` — `{ sourcePath, targetPath, recursive?, overwrite? }`. Источник-каталог без `recursive: true` даёт `conflict`. `overwrite` по умолчанию `false`. Если цель — сам источник под другим именем, каталог, в котором он лежит, или место внутри него, ответ — `conflict`; в папке Windows другое имя — это и другой регистр букв. С `overwrite: true` старая цель остаётся на месте, пока копия не готова.
 
 `fs.remove` — `{ path, recursive? }`. Нет пути — успех `{ "ok": true }` (sync engine удаляет то, чего уже может не быть). Непустой каталог без `recursive: true` — `conflict`.
 
