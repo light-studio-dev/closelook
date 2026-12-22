@@ -1,7 +1,7 @@
+import { dlopen, FFIType, ptr } from 'bun:ffi';
 import { spawn } from 'node:child_process';
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { connect as connectTcp } from 'node:net';
-import { dlopen, FFIType, ptr } from 'bun:ffi';
 
 import { OutputBuffer } from './output-buffer';
 import { scrubEnv } from './scrub';
@@ -322,9 +322,18 @@ export function spawnShell(options: ShellOptions): ShellHandle {
         const exitCode = timedOut ? 124 : (code ?? exitFromSignal(signal));
         const grace = setTimeout(() => {
             // Wait out the subscriber, then take bytes already sitting in the
-            // pipe buffer. A few extra reads cover the tail; they stop even if
-            // a background job is still writing.
-            let extras = 0;
+            // pipe buffers. Four reads empty a full one. They stop even if a
+            // background job is still writing.
+            const pipes = [
+                { reads: 4, take: () => takeReady(outPipe.readFd, outDecoder, true) },
+                { reads: 4, take: () => takeReady(errPipe.readFd, errDecoder, false) },
+            ];
+            const takeOne = (): boolean =>
+                pipes.some((pipe) => {
+                    if (pipe.reads === 0 || !pipe.take()) return false;
+                    pipe.reads -= 1;
+                    return true;
+                });
             const settle = (): void => {
                 void chain.then(
                     () => {
@@ -334,12 +343,7 @@ export function spawnShell(options: ShellOptions): ShellHandle {
                             settle();
                             return;
                         }
-                        const pulled =
-                            extras < 4 &&
-                            (takeReady(outPipe.readFd, outDecoder, true) ||
-                                takeReady(errPipe.readFd, errDecoder, false));
-                        if (pulled) {
-                            extras += 1;
+                        if (takeOne()) {
                             schedule();
                             settle();
                             return;
