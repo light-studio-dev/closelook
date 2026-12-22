@@ -102,9 +102,9 @@ export class SandboxRuntime {
             },
             { slow: true },
         );
-        router.register('pty.create', (params) => {
+        router.register('pty.create', (params, ctx) => {
             const size = readSize(requireObject(params), false);
-            return Promise.resolve(this.pty.create(size.cols, size.rows));
+            return Promise.resolve(this.pty.create(ctx.socketId, size.cols, size.rows));
         });
         router.register('pty.open', async (params, ctx) => {
             const record = requireObject(params);

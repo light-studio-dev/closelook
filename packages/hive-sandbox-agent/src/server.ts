@@ -96,6 +96,11 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
         throw new Error(`Refusing to listen on port ${String(config.port)}`);
     }
 
+    const release = (socketId: string): void => {
+        watches.closeSocket(socketId);
+        runtime.detach(socketId);
+    };
+
     const server = Bun.serve<SocketData>({
         port: config.port,
         hostname: config.listenHost,
@@ -218,6 +223,9 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                     .then((response) => sendFrame(ws, state, response))
                     .finally(() => {
                         state.queuedBytes -= cost;
+                        // The request may have waited until after the connection
+                        // closed, and then opened a terminal or a watch for it.
+                        if (state.closed) release(state.id);
                     });
                 // Requests start in the order they came. The next one waits until
                 // this one is done, unless this one can take long.
@@ -264,8 +272,7 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                 ws.data.drain = null;
                 resume?.();
                 if (!ws.data.counted) return;
-                watches.closeSocket(ws.data.id);
-                runtime.detach(ws.data.id);
+                release(ws.data.id);
                 bump(-1);
             },
         },

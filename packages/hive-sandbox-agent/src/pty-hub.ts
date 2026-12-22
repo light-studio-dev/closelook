@@ -37,6 +37,10 @@ interface Session {
     child: ChildProcess;
     buffer: OutputBuffer;
     subs: Subscribers;
+    /** The connection that created the terminal, while it is open. */
+    owner: string | null;
+    /** When the last connection that used the terminal closed. */
+    leftAt: number;
     exits: ExitSub[];
     timer: ReturnType<typeof setInterval>;
     decoder: TextDecoder;
@@ -44,6 +48,11 @@ interface Session {
     alive: boolean;
     busy: boolean;
     released: boolean;
+}
+
+/** True while the connection that created the terminal, or one that opened it, is there. */
+function isUsed(session: Session): boolean {
+    return session.owner !== null || !session.subs.empty;
 }
 
 /**
@@ -60,8 +69,8 @@ export class PtyHub {
         private readonly config: AgentConfig,
     ) {}
 
-    create(cols: number | undefined, rows: number | undefined): PtyCreateResult {
-        if (this.sessions.size >= MAX_TERMINALS) {
+    create(socketId: string, cols: number | undefined, rows: number | undefined): PtyCreateResult {
+        if (this.sessions.size >= MAX_TERMINALS && !this.dropUnused()) {
             throw new AgentError('conflict', 'Too many terminals');
         }
         const width = cols ?? DEFAULT_COLS;
@@ -100,6 +109,8 @@ export class PtyHub {
             child,
             buffer: new OutputBuffer(this.config.taskLogBytes),
             subs: new Subscribers(),
+            owner: socketId,
+            leftAt: 0,
             exits: [],
             timer: setInterval(() => {
                 this.tick(session);
@@ -176,9 +187,13 @@ export class PtyHub {
         return { ok: true };
     }
 
+    /** The terminals stay, so that a client can open them again after a lost connection. */
     detach(socketId: string): void {
         for (const session of this.sessions.values()) {
+            const used = isUsed(session);
             session.subs.removeSocket(socketId);
+            if (session.owner === socketId) session.owner = null;
+            if (used && !isUsed(session)) session.leftAt = Date.now();
             for (let index = session.exits.length - 1; index >= 0; index -= 1) {
                 if (session.exits[index]?.socketId === socketId) session.exits.splice(index, 1);
             }
@@ -189,6 +204,19 @@ export class PtyHub {
         const all = [...this.sessions.values()];
         this.sessions.clear();
         await Promise.all(all.map((session) => this.destroy(session)));
+    }
+
+    /** Closes the terminal that has gone unused the longest. False when all are in use. */
+    private dropUnused(): boolean {
+        let oldest: Session | undefined;
+        for (const session of this.sessions.values()) {
+            if (isUsed(session)) continue;
+            if (oldest === undefined || session.leftAt < oldest.leftAt) oldest = session;
+        }
+        if (oldest === undefined) return false;
+        this.sessions.delete(oldest.id);
+        void this.destroy(oldest);
+        return true;
     }
 
     private tick(session: Session): void {
