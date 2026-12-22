@@ -63,7 +63,7 @@ export const HIVE_SANDBOX_DEFAULTS = {
     containerPrefix: 'hive-sandbox-',
     managerContainerName: 'hive-sandbox-manager',
     stateVolumeName: 'hive-sandbox-state',
-    networkName: 'hive-sandbox',
+    networkName: 'hive-sandbox-net',
     image: 'hive-sandbox-base',
     stateDir: '/state',
     /** 15 minutes. */

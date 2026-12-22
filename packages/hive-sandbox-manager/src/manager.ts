@@ -142,13 +142,15 @@ export class SandboxManager {
     async start(id: string, sessionLabel?: string): Promise<StartSandboxResponse> {
         this.record(id);
         return this.exclusive(async () => {
+            const record = this.record(id);
             const container = await this.docker.inspect(this.name(id));
-            if (!container?.running) await this.checkFolder(this.record(id).hostPath);
+            const ready = container?.running === true && (await this.isCurrent(record, container));
+            if (!ready) await this.checkFolder(record.hostPath);
             const slept = await this.sleepOthers(id);
             const began = Date.now();
             let dev: SandboxDevState;
             try {
-                if (container?.running) {
+                if (ready) {
                     // The count stays: when it is zero, the agent will not report it again.
                     await this.touch(id, { lastActivityAt: this.now().toISOString() });
                 } else {
@@ -157,7 +159,7 @@ export class SandboxManager {
                         lastActivityAt: this.now().toISOString(),
                         lastActiveConnections: null,
                     });
-                    await this.startContainer(this.record(id), container);
+                    await this.startContainer(record, container);
                 }
                 dev = await this.waitForAgent(id);
             } catch (error) {
@@ -165,7 +167,7 @@ export class SandboxManager {
                 throw startFailure(error);
             }
             this.failed.delete(id);
-            if (!container?.running) this.log(`started ${id} in ${String(Date.now() - began)} ms`);
+            if (!ready) this.log(`started ${id} in ${String(Date.now() - began)} ms`);
             return {
                 status: 'running',
                 dev,
@@ -338,23 +340,26 @@ export class SandboxManager {
         existing: ContainerInfo | null,
     ): Promise<void> {
         const name = this.name(record.id);
-        const image = await this.docker.imageId(this.config.image);
-        if (image === null) {
-            throw unavailable(
-                REASON.startFailed,
-                `The image ${this.config.image} is missing. Build it first`,
-            );
-        }
-        const spec = this.containerSpec(record);
-        const current =
-            existing?.imageId === image &&
-            existing.labels[CONFIG_LABEL] === spec.Labels[CONFIG_LABEL];
-        if (!current) {
+        if (existing === null || !(await this.isCurrent(record, existing))) {
+            if ((await this.docker.imageId(this.config.image)) === null) {
+                throw unavailable(
+                    REASON.startFailed,
+                    `The image ${this.config.image} is missing. Build it first`,
+                );
+            }
             // Nothing is lost: the project is on the host, and the rest can be downloaded again.
             if (existing !== null) await this.docker.remove(name);
-            await this.createContainer(record.id, name, spec);
+            await this.createContainer(record.id, name, this.containerSpec(record));
         }
         await this.docker.start(name);
+    }
+
+    /** False when a setting or the image changed since the container was made. */
+    private async isCurrent(record: SandboxRecord, container: ContainerInfo): Promise<boolean> {
+        const { Labels } = this.containerSpec(record);
+        if (container.labels[CONFIG_LABEL] !== Labels[CONFIG_LABEL]) return false;
+        const image = await this.docker.imageId(this.config.image);
+        return image === null || image === container.imageId;
     }
 
     private async createContainer(id: string, name: string, spec: ContainerSpec): Promise<void> {

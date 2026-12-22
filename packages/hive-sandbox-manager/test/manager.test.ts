@@ -31,7 +31,7 @@ describe('create', () => {
                     MemorySwap: 2048 * 1024 * 1024,
                     SecurityOpt: ['no-new-privileges:true'],
                     Init: false,
-                    NetworkMode: 'hive-sandbox',
+                    NetworkMode: 'hive-sandbox-net',
                     Mounts: [{ Type: 'bind', Source: PROJECT_DIR, Target: '/workspace' }],
                     PortBindings: { '13500/tcp': [{ HostIp: '127.0.0.1', HostPort: '13500' }] },
                 });
@@ -224,6 +224,29 @@ describe('start', () => {
             docker.containers.clear();
             expect(await recreated(changed)).toBe(true);
             expect(docker.env(name(id)).get('SANDBOX_SESSION_SECRET')).toBe(secret);
+        });
+    });
+
+    test('replaces a running container when a setting changed', async () => {
+        await withManager(async ({ manager, docker, restart }) => {
+            const { id } = await manager.create({});
+            const changed = await restart({ SANDBOX_GATEWAY_PORT: '13501' });
+            const started = await changed.start(id);
+            expect(started.session.previewUrl).toBe(`http://${id}.sbx.localhost:13501`);
+            const container = docker.containers.get(name(id));
+            expect(container?.running).toBe(true);
+            expect(Object.keys(container?.spec.HostConfig.PortBindings ?? {})).toEqual([
+                '13501/tcp',
+            ]);
+        });
+    });
+
+    test('wakes a container whose image is not there under its name any more', async () => {
+        await withManager(async ({ manager, docker }) => {
+            const { id } = await manager.create({});
+            await manager.sleep(id);
+            docker.image = null;
+            expect((await manager.start(id)).status).toBe('running');
         });
     });
 

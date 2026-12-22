@@ -10,18 +10,9 @@
 
 ## Запуск
 
-Сначала нужен образ `hive-sandbox-base`, его собирает [docker/hive-sandbox](../../docker/hive-sandbox/README.md). Из корня репозитория:
+`bun sandbox:up` и `bun sandbox:down` из корня репозитория. Настройки, порты и логи описаны в [инструкции](../../docs/hive-sandbox/local.md). Контейнер задаёт [compose.yaml](../../docker/hive-sandbox/compose.yaml).
 
-```sh
-bun --filter @onlook/hive-sandbox-manager bundle
-docker build -t hive-sandbox-manager docker/hive-sandbox-manager
-docker network create hive-sandbox
-docker run -d --name hive-sandbox-manager --network hive-sandbox -p 127.0.0.1:13600:13600 -v /var/run/docker.sock:/var/run/docker.sock -v hive-sandbox-state:/state -v "<папка проекта>:/project:ro" -e "SANDBOX_PROJECT_DIR=<папка проекта>" -e SANDBOX_PROJECT_MOUNT=/project -e "SANDBOX_SERVICE_KEY=<ключ, не короче 16 символов>" hive-sandbox-manager
-```
-
-Папка проекта — абсолютный путь на хосте, в Windows обычный путь с диском, например `C:\DITT\closelook-demo`. Папка уже должна содержать сайт: manager ничего в неё не копирует.
-
-Логи: `docker logs hive-sandbox-manager` и `docker logs hive-sandbox-<id>`.
+Папка проекта уже должна содержать сайт: manager ничего в неё не копирует.
 
 ## Проверка
 

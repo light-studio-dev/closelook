@@ -68,7 +68,7 @@
 
 Контейнер песочницы публикует порт только пока он запущен: `127.0.0.1:<gatewayPort>:<gatewayPort>`. Спящий контейнер порт не держит, поэтому следующая песочница может занять тот же порт.
 
-Имя контейнера — `containerName(id)` → `hive-sandbox-<id>`. Manager — `hive-sandbox-manager`. Том состояния — `hive-sandbox-state`. Сеть — `hive-sandbox`. Чужие контейнеры и общая очистка Docker в инструкции не используются.
+Имя контейнера — `containerName(id)` → `hive-sandbox-<id>`. Manager — `hive-sandbox-manager`. Том состояния — `hive-sandbox-state`. Сеть — `hive-sandbox-net`. Чужие контейнеры и общая очистка Docker в инструкции не используются.
 
 Флаги контейнера песочницы, которые manager обязан выставить:
 
@@ -97,7 +97,7 @@
 | `SANDBOX_PROJECT_MOUNT` | нет | manager | Та же папка внутри контейнера manager, только для чтения. По ней manager замечает, что папки проекта нет |
 | `SANDBOX_STATE_DIR` | `/state` | manager | Каталог файла состояния, сюда подключён том `hive-sandbox-state` |
 | `SANDBOX_IMAGE` | `hive-sandbox-base` | manager | Образ песочницы |
-| `SANDBOX_NETWORK` | `hive-sandbox` | manager | Сеть Docker, в которой manager и песочницы видят друг друга |
+| `SANDBOX_NETWORK` | `hive-sandbox-net` | manager | Сеть Docker, в которой manager и песочницы видят друг друга |
 | `SANDBOX_WORKSPACE_DIR` | `/workspace` | агент | Корень внутри контейнера |
 | `SANDBOX_CONTAINER_PREFIX` | `hive-sandbox-` | manager | Префикс имён |
 | `SANDBOX_IDLE_TIMEOUT_SECONDS` | `900` | manager | Сон |
@@ -280,7 +280,7 @@ starting|error → deleted     DELETE до перехода в running
 
 Состояние manager — файл `state.json` в `SANDBOX_STATE_DIR`. Наружу торчат только поля REST. Повреждённый файл manager не перезаписывает и не стартует: другой копии списка нет.
 
-Перед пробуждением manager сверяет контейнер с образом и настройками. Если они изменились или контейнер удалили вручную, он создаёт контейнер заново: файлы проекта лежат на хосте и не теряются.
+При каждом `start` manager сверяет контейнер с образом и настройками. Если они изменились или контейнер удалили вручную, он создаёт контейнер заново, даже если старый ещё работает: файлы проекта лежат на хосте и не теряются.
 
 При каждом запуске и перезапуске задачи `dev` агент сначала выполняет `SANDBOX_SETUP_COMMAND`. Когда всё установлено, это доли секунды, зато чинится прерванная установка и `node_modules` из Windows с программами для другой системы. Ошибка установки переводит `dev.state` в `error`, если каталога `node_modules` нет. Если он есть, агент пишет об ошибке в лог и запускает `dev` с тем, что установлено. Лог остаётся в буфере задачи. Файл `.codesandbox/tasks.json` агент не читает.
 
@@ -395,7 +395,7 @@ starting|error → deleted     DELETE до перехода в running
 
 `session` — это `HiveSandboxSession`. Его сервер Closelook отдаёт браузеру из tRPC `sandbox.start`. Браузер открывает `agentUrl?token=...`. Поле `provider` отличает сессию от объекта CodeSandbox на время, пока живы оба провайдера.
 
-Повторный `start` уже работающей песочницы контейнер не пересоздаёт и выпускает новый токен.
+Повторный `start` уже работающей песочницы контейнер не пересоздаёт, если образ и настройки прежние, и выпускает новый токен.
 
 ### `POST /v1/sandboxes/:id/sleep`
 
