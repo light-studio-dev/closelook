@@ -182,10 +182,8 @@ export async function startAgent(options: StartAgentOptions): Promise<RunningAge
                 // is on memory, not on the number of requests. There is room for
                 // two messages of the largest size.
                 const cost = size + QUEUED_REQUEST_OVERHEAD;
-                if (
-                    state.queuedBytes > 0 &&
-                    state.queuedBytes + cost > 2 * config.maxMessageBytes
-                ) {
+                const room = 2 * (config.maxMessageBytes + QUEUED_REQUEST_OVERHEAD);
+                if (state.queuedBytes + cost > room) {
                     await sendFrame(ws, state, {
                         jsonrpc: JSONRPC_VERSION,
                         id: requestId(message),

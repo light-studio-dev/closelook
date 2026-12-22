@@ -1,8 +1,8 @@
+import { describe, expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
 import { mkdir, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { connect as connectTcp } from 'node:net';
 import path from 'node:path';
-import { describe, expect, test } from 'bun:test';
 
 import { AGENT_ERROR_CODE, WS_CLOSE_CODE } from '@onlook/hive-sandbox-contract';
 
@@ -239,6 +239,33 @@ describe('agent protocol', () => {
             });
         });
     }, 30_000);
+
+    test('two requests of the largest size can wait at once', async () => {
+        const maxMessageBytes = 64 * 1024;
+        const params = { path: 'a', type: 'text', content: '' };
+        const frame = JSON.stringify({ jsonrpc: '2.0', id: '1', method: 'fs.write', params });
+        const largest = { ...params, content: 'x'.repeat(maxMessageBytes - frame.length) };
+        await withWorkspace(async (dir) => {
+            await withAgent(
+                dir,
+                async (agent, token) => {
+                    const client = await AgentClient.connect(
+                        `ws://127.0.0.1:${String(agent.port)}/_agent?token=${token}`,
+                    );
+                    const replies = await Promise.all([
+                        client.call('fs.write', largest),
+                        client.call('fs.write', largest),
+                    ]);
+                    expect(replies.map((reply) => reply.result)).toEqual([
+                        { ok: true },
+                        { ok: true },
+                    ]);
+                    client.close();
+                },
+                { maxMessageBytes },
+            );
+        });
+    });
 
     test('refuses a request only while too much data is waiting', async () => {
         await withWorkspace(async (dir) => {
