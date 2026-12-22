@@ -109,6 +109,23 @@ describe('commands', () => {
         });
     }, 20_000);
 
+    test('keeps the error text when a megabyte of output comes right before it', async () => {
+        await withWorkspace(async (dir) => {
+            await withAgent(dir, async (agent, token) => {
+                const client = await connect(agent.port, token);
+                // The output fits into the pipe, so the command is done at once.
+                await writeFile(path.join(dir, 'big'), 'x'.repeat(1024 * 1024 - 4096));
+                for (let round = 0; round < 5; round += 1) {
+                    const failed = await client.call('exec.run', {
+                        command: 'cat big; echo REAL-ERROR >&2; exit 1',
+                    });
+                    expect(failed.error?.data?.output?.trimEnd().endsWith('REAL-ERROR')).toBe(true);
+                }
+                client.close();
+            });
+        });
+    });
+
     test('strips SANDBOX_SESSION_SECRET and times out with exit 124', async () => {
         const previous = process.env.SANDBOX_SESSION_SECRET;
         process.env.SANDBOX_SESSION_SECRET = SECRET;

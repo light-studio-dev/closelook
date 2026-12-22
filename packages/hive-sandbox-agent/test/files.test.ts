@@ -90,6 +90,19 @@ describe('copy and rename overlap', () => {
         });
     });
 
+    test('rename does not replace another file that differs only in letter case', async () => {
+        await withWorkspace(async (dir) => {
+            const workspace = await Workspace.open(dir);
+            await writeFile(path.join(dir, 'button.tsx'), 'one');
+            await writeFile(path.join(dir, 'Button.tsx'), 'two');
+            const error = await rejection(() =>
+                renameWorkspacePath(workspace, 'button.tsx', 'Button.tsx'),
+            );
+            expect((error as AgentError).reason).toBe('already_exists');
+            expect(await readFile(path.join(dir, 'Button.tsx'), 'utf8')).toBe('two');
+        });
+    });
+
     test('rename into a parent or child is rejected', async () => {
         await withWorkspace(async (dir) => {
             const workspace = await Workspace.open(dir);

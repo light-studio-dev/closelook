@@ -3,12 +3,17 @@ import { createGunzip } from 'node:zlib';
 import type { Socket } from 'node:net';
 import type { Gunzip } from 'node:zlib';
 
+import { SESSION_TOKEN_PREFIX } from '@onlook/hive-sandbox-contract';
+
 import { probePort } from './proc';
 
 const SEND_HIGH_WATER = 1024 * 1024;
 const QUEUE_LIMIT = 1024 * 1024;
 /** Bytes of response body queued toward a slow client before the upstream pauses. */
 const RESPONSE_HIGH_WATER = 64 * 1024;
+
+/** A session token of the agent. Any other `Authorization` belongs to the site. */
+const AGENT_AUTHORIZATION = new RegExp(`^bearer\\s+${SESSION_TOKEN_PREFIX}\\.`, 'i');
 
 const HOP_BY_HOP = [
     'connection',
@@ -198,7 +203,8 @@ export class PreviewBridge {
         current: number,
     ): boolean {
         const size = byteLength(data);
-        if (current + size > QUEUE_LIMIT) return false;
+        // The limit is for what piles up. One large message may always pass.
+        if (current > 0 && current + size > QUEUE_LIMIT) return false;
         queue.push(data);
         setBytes(current + size);
         return true;
@@ -273,7 +279,6 @@ function requestHead(req: Request, path: string): string {
         'host',
         'content-length',
         'accept-encoding',
-        'authorization',
         'proxy-authorization',
         'x-forwarded-for',
         'x-forwarded-host',
@@ -281,6 +286,7 @@ function requestHead(req: Request, path: string): string {
     ]);
     req.headers.forEach((value, key) => {
         if (skip.has(key.toLowerCase())) return;
+        if (key.toLowerCase() === 'authorization' && AGENT_AUTHORIZATION.test(value)) return;
         lines.push(`${key}: ${value}`);
     });
     const hasBody = requestHasBody(req);
