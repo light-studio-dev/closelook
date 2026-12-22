@@ -1,7 +1,6 @@
 import { api } from '@/trpc/client';
-import { SandboxTemplates, Templates } from '@onlook/constants';
 import { createDefaultProject } from '@onlook/db';
-import { CreateRequestContextType } from '@onlook/models';
+import { CreateRequestContextType, Templates } from '@onlook/models';
 import { type ImageMessageContext } from '@onlook/models/chat';
 import { makeAutoObservable } from "mobx";
 import { parseRepoUrl } from '../editor/pages/helper';
@@ -39,7 +38,7 @@ export class CreateManager {
 
             const [{ sandboxId, previewUrl }, projectName] = await Promise.all([
                 api.sandbox.fork.mutate({
-                    sandbox: SandboxTemplates[Templates.EMPTY_NEXTJS],
+                    template: Templates.EMPTY_NEXTJS,
                     config,
                 }),
                 this.generateProjectName(prompt)

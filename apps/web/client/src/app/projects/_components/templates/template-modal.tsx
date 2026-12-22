@@ -3,7 +3,6 @@
 import { useAuthContext } from '@/app/auth/auth-context';
 import { api } from '@/trpc/react';
 import { LocalForageKeys, Routes } from '@/utils/constants';
-import { getSandboxPreviewUrl } from '@onlook/constants';
 import type { Project, User } from '@onlook/models';
 import { Button } from '@onlook/ui/button';
 import {
@@ -51,6 +50,8 @@ export function TemplateModal({
 }: TemplateModalProps) {
     const { mutateAsync: forkTemplate } = api.project.fork.useMutation();
     const { data: branches } = api.branch.getByProjectId.useQuery({ projectId: templateProject.id, onlyDefault: true });
+    const sandboxId = branches?.[0]?.sandbox.id;
+    const { data: previewUrl } = api.sandbox.previewUrl.useQuery({ sandboxId: sandboxId ?? '' }, { enabled: !!sandboxId });
     const { setIsAuthModalOpen } = useAuthContext();
     const [isCreatingProject, setIsCreatingProject] = useState(false);
     const router = useRouter();
@@ -97,13 +98,12 @@ export function TemplateModal({
     };
 
     const handlePreviewTemplate = () => {
-        if (!branches || branches.length === 0 || !branches[0]?.sandbox.id) {
+        if (!previewUrl) {
             toast.error('No branches found for this template');
             return;
         }
 
-        const sandboxUrl = getSandboxPreviewUrl(branches[0].sandbox.id, 3000);
-        window.open(sandboxUrl, '_blank');
+        window.open(previewUrl, '_blank');
     }
 
     const handleEditTemplate = () => {

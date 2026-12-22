@@ -1,12 +1,12 @@
-import { CodeProvider, createCodeProviderClient, getStaticCodeProvider, type Provider } from '@onlook/code-provider';
+import { sandboxes } from '@/server/sandboxes';
+import type { Provider } from '@onlook/code-provider';
 
 export async function forkBuildSandbox(
     sandboxId: string,
     userId: string,
     deploymentId: string,
 ): Promise<{ provider: Provider; sandboxId: string }> {
-    const CodesandboxProvider = await getStaticCodeProvider(CodeProvider.CodeSandbox);
-    const project = await CodesandboxProvider.createProject({
+    const project = await sandboxes.createProject({
         source: 'template',
         id: sandboxId,
         title: 'Deployment Fork of ' + sandboxId,
@@ -14,14 +14,10 @@ export async function forkBuildSandbox(
         tags: ['deployment', 'preview', userId, deploymentId],
     });
 
-    const forkedProvider = await createCodeProviderClient(CodeProvider.CodeSandbox, {
-        providerOptions: {
-            codesandbox: {
-                sandboxId: project.id,
-                userId,
-                initClient: true,
-            },
-        },
+    const forkedProvider = await sandboxes.connect({
+        sandboxId: project.id,
+        userId,
+        initClient: true,
     });
 
     return {

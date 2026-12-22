@@ -8,8 +8,6 @@ import {
     type CopyFilesInput,
     type CreateDirectoryInput,
     type CreateDirectoryOutput,
-    type CreateProjectInput,
-    type CreateProjectOutput,
     type CreateSessionInput,
     type CreateSessionOutput,
     type CreateTerminalInput,
@@ -175,19 +173,6 @@ export class NodeFsProvider extends Provider {
 
     async ping(): Promise<boolean> {
         return true;
-    }
-
-    static async createProject(input: CreateProjectInput): Promise<CreateProjectOutput> {
-        return {
-            id: input.id,
-        };
-    }
-
-    static async createProjectFromGit(input: {
-        repoUrl: string;
-        branch: string;
-    }): Promise<CreateProjectOutput> {
-        throw new Error('createProjectFromGit not implemented for NodeFs provider');
     }
 
     async pauseProject(input: PauseProjectInput): Promise<PauseProjectOutput> {
