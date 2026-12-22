@@ -1,10 +1,79 @@
+import { describe, expect, test } from 'bun:test';
 import { createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
-import { describe, expect, test } from 'bun:test';
 
 import { ACTIVITY_SIGNATURE_HEADER } from '@onlook/hive-sandbox-contract';
 
 import { ActivityReporter, activitySignature } from '../src/activity';
+
+describe('activity reports', () => {
+    test('repeats the report of no connections until the manager accepts it', async () => {
+        const seen: number[] = [];
+        let refuse = 2;
+        const reporter = reportTo((count) => {
+            seen.push(count);
+            refuse -= 1;
+            return refuse >= 0 ? 503 : 200;
+        });
+        reporter.note(0);
+        await waitFor(() => seen.length >= 3);
+        await pause(100);
+        // Accepted the third time. More of them would keep the sandbox awake.
+        expect(seen).toEqual([0, 0, 0]);
+        reporter.stop();
+    });
+
+    test('stops repeating it as soon as someone connects', async () => {
+        const seen: number[] = [];
+        const reporter = reportTo((count) => {
+            seen.push(count);
+            return 503;
+        });
+        reporter.note(0);
+        await waitFor(() => seen.length >= 2);
+        reporter.note(1);
+        await waitFor(() => seen.includes(1));
+        await pause(100);
+        expect(seen.slice(seen.indexOf(1))).toEqual([1]);
+        reporter.stop();
+    });
+
+    test('sends the reports in order, even when one takes long', async () => {
+        const seen: number[] = [];
+        const reporter = reportTo(async (count) => {
+            if (count === 1) await pause(80);
+            seen.push(count);
+            return 200;
+        });
+        reporter.note(1);
+        reporter.note(0);
+        await waitFor(() => seen.length >= 2);
+        expect(seen).toEqual([1, 0]);
+        reporter.stop();
+    });
+});
+
+/** A reporter that repeats after 20 ms and asks `answer` for the status of each report. */
+function reportTo(answer: (count: number) => number | Promise<number>): ActivityReporter {
+    const fetchImpl = async (_url: unknown, init?: RequestInit): Promise<Response> => {
+        const body = JSON.parse(init?.body as string) as { activeConnections: number };
+        return new Response('{}', { status: await answer(body.activeConnections) });
+    };
+    return new ActivityReporter({
+        sandboxId: 'sbx01234567',
+        secret: 'test-secret',
+        managerInternalUrl: 'http://manager.invalid',
+        intervalSeconds: 3600,
+        retryMs: 20,
+        fetchImpl: fetchImpl as typeof fetch,
+    });
+}
+
+function pause(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+        setTimeout(resolve, ms);
+    });
+}
 
 describe('activity signature', () => {
     test('is lowercase hex HMAC over id, time, and count separated by newlines', () => {
