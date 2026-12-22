@@ -5,9 +5,9 @@ import type { ReactNode } from 'react';
 import { createContext, useContext, useState } from 'react';
 
 import type { Provider } from '@onlook/code-provider';
-import { CodeProvider, createCodeProviderClient } from '@onlook/code-provider';
-import { NEXT_JS_FILE_EXTENSIONS, SandboxTemplates, Templates } from '@onlook/constants';
-import { RouterType } from '@onlook/models';
+import { connectWithSession } from '@onlook/code-provider';
+import { NEXT_JS_FILE_EXTENSIONS } from '@onlook/constants';
+import { RouterType, Templates } from '@onlook/models';
 import { isTargetFile } from '@onlook/utility';
 
 import type { NextJsProjectValidation, ProcessedFile } from '@/app/projects/types';
@@ -123,30 +123,20 @@ export const ProjectCreationProvider = ({ children, totalSteps }: ProjectCreatio
                 (f) => f.path.endsWith('package.json') && f.type === ProcessedFileType.TEXT,
             );
 
-            const template = SandboxTemplates[Templates.BLANK];
             const forkedSandbox = await forkSandbox({
-                sandbox: {
-                    id: template.id,
-                    port: detectPortFromPackageJson(packageJsonFile),
-                },
+                template: Templates.BLANK,
+                port: detectPortFromPackageJson(packageJsonFile),
                 config: {
                     title: `Imported project - ${user.id}`,
                     tags: ['imported', 'local', user.id],
                 },
             });
 
-            const provider = await createCodeProviderClient(CodeProvider.CodeSandbox, {
-                providerOptions: {
-                    codesandbox: {
-                        sandboxId: forkedSandbox.sandboxId,
-                        userId: user.id,
-                        initClient: true,
-                        keepActiveWhileConnected: false,
-                        getSession: async (sandboxId) => {
-                            return startSandbox({ sandboxId });
-                        },
-                    },
-                },
+            const provider = await connectWithSession({
+                sandboxId: forkedSandbox.sandboxId,
+                userId: user.id,
+                keepActiveWhileConnected: false,
+                getSession: () => startSandbox({ sandboxId: forkedSandbox.sandboxId }),
             });
 
             await uploadToSandbox(projectData.files, provider);

@@ -11,29 +11,10 @@ import {
     projects,
     userProjects,
     type DrizzleDb,
-    type Frame,
 } from "@onlook/db";
 
 /** Type representing a db instance or transaction that has query capabilities */
 type DbOrTx = Pick<DrizzleDb, 'query'>;
-
-export function extractCsbPort(frames: Frame[]): number | null {
-    if (!frames || frames.length === 0) return null;
-
-    for (const frame of frames) {
-        if (frame.url) {
-            // Match CSB preview URL pattern: https://sandboxId-port.csb.app
-            const match = frame.url.match(/https:\/\/[^-]+-(\d+)\.csb\.app/);
-            if (match && match[1]) {
-                const port = parseInt(match[1], 10);
-                if (!isNaN(port)) {
-                    return port;
-                }
-            }
-        }
-    }
-    return null;
-}
 
 /**
  * Verifies that a user has access to a project by checking the userProjects table.

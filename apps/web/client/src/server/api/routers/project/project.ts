@@ -4,7 +4,8 @@ import { trackEvent } from '@/utils/analytics/server';
 import { TRPCError } from '@trpc/server';
 import FirecrawlApp from '@mendable/firecrawl-js';
 import { initModel } from '@onlook/ai';
-import { getSandboxPreviewUrl, STORAGE_BUCKETS } from '@onlook/constants';
+import { getPreviewPort, sandboxes } from '@/server/sandboxes';
+import { STORAGE_BUCKETS } from '@onlook/constants';
 import {
     branches,
     canvases,
@@ -38,7 +39,7 @@ import { and, eq, ne } from 'drizzle-orm';
 import { z } from 'zod';
 import { projectCreateRequestRouter } from './createRequest';
 import { fork } from './fork';
-import { extractCsbPort, verifyProjectAccess } from './helper';
+import { verifyProjectAccess } from './helper';
 
 export const projectRouter = createTRPCRouter({
     hasAccess: protectedProcedure
@@ -81,8 +82,8 @@ export const projectRouter = createTRPCRouter({
                 }
 
                 // Extract port from existing frame URL or fall back to 3000
-                const port = extractCsbPort(branch.frames) ?? 3000;
-                const url = getSandboxPreviewUrl(branch.sandboxId, port);
+                const port = getPreviewPort(branch.frames) ?? 3000;
+                const url = sandboxes.previewUrl(branch.sandboxId, port);
                 const app = new FirecrawlApp({ apiKey: env.FIRECRAWL_API_KEY });
 
                 // Optional: Add actions to click the button for CSB free tier

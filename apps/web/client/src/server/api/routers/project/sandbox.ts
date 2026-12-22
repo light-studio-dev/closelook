@@ -1,43 +1,12 @@
 import { TRPCError } from '@trpc/server';
 import { z } from 'zod';
 
-import {
-    CodeProvider,
-    createCodeProviderClient,
-    getStaticCodeProvider,
-} from '@onlook/code-provider';
-import { getSandboxPreviewUrl, SandboxTemplates, Templates } from '@onlook/constants';
+import { Templates } from '@onlook/models';
 import { shortenUuid } from '@onlook/utility/src/id';
 
+import { sandboxes } from '@/server/sandboxes';
 import { createTRPCRouter, protectedProcedure } from '../../trpc';
 import { listAccessibleSandboxIds, verifySandboxAccess } from './helper';
-
-function getProvider({
-    sandboxId,
-    userId,
-    provider = CodeProvider.CodeSandbox,
-}: {
-    sandboxId: string;
-    provider?: CodeProvider;
-    userId?: undefined | string;
-}) {
-    if (provider === CodeProvider.CodeSandbox) {
-        return createCodeProviderClient(CodeProvider.CodeSandbox, {
-            providerOptions: {
-                codesandbox: {
-                    sandboxId,
-                    userId,
-                },
-            },
-        });
-    } else {
-        return createCodeProviderClient(CodeProvider.NodeFs, {
-            providerOptions: {
-                nodefs: {},
-            },
-        });
-    }
-}
 
 export const sandboxRouter = createTRPCRouter({
     create: protectedProcedure
@@ -47,13 +16,10 @@ export const sandboxRouter = createTRPCRouter({
             }),
         )
         .mutation(async ({ input }) => {
-            // Create a new sandbox using the static provider
-            const CodesandboxProvider = await getStaticCodeProvider(CodeProvider.CodeSandbox);
-
             // Use the empty Next.js template
-            const template = SandboxTemplates[Templates.EMPTY_NEXTJS];
+            const template = sandboxes.templates[Templates.EMPTY_NEXTJS];
 
-            const newSandbox = await CodesandboxProvider.createProject({
+            const newSandbox = await sandboxes.createProject({
                 source: 'template',
                 id: template.id,
                 title: input.title || 'Onlook Test Sandbox',
@@ -63,7 +29,7 @@ export const sandboxRouter = createTRPCRouter({
 
             return {
                 sandboxId: newSandbox.id,
-                previewUrl: getSandboxPreviewUrl(newSandbox.id, template.port),
+                previewUrl: sandboxes.previewUrl(newSandbox.id, template.port),
             };
         }),
 
@@ -76,7 +42,7 @@ export const sandboxRouter = createTRPCRouter({
         .mutation(async ({ input, ctx }) => {
             const userId = ctx.user.id;
             await verifySandboxAccess(ctx.db, userId, input.sandboxId);
-            const provider = await getProvider({
+            const provider = await sandboxes.connect({
                 sandboxId: input.sandboxId,
                 userId,
             });
@@ -96,7 +62,7 @@ export const sandboxRouter = createTRPCRouter({
         )
         .mutation(async ({ input, ctx }) => {
             await verifySandboxAccess(ctx.db, ctx.user.id, input.sandboxId);
-            const provider = await getProvider({ sandboxId: input.sandboxId });
+            const provider = await sandboxes.connect({ sandboxId: input.sandboxId });
             try {
                 await provider.pauseProject({});
             } finally {
@@ -105,7 +71,7 @@ export const sandboxRouter = createTRPCRouter({
         }),
     list: protectedProcedure.input(z.object({ sandboxId: z.string() })).query(async ({ input, ctx }) => {
         await verifySandboxAccess(ctx.db, ctx.user.id, input.sandboxId);
-        const provider = await getProvider({ sandboxId: input.sandboxId });
+        const provider = await sandboxes.connect({ sandboxId: input.sandboxId });
         const res = await provider.listProjects({});
         // TODO future iteration of code provider abstraction will need this code to be refactored
         if ('projects' in res) {
@@ -118,13 +84,15 @@ export const sandboxRouter = createTRPCRouter({
         }
         return [];
     }),
+    previewUrl: protectedProcedure
+        .input(z.object({ sandboxId: z.string(), port: z.number().default(3000) }))
+        .query(({ input }) => sandboxes.previewUrl(input.sandboxId, input.port)),
     fork: protectedProcedure
         .input(
             z.object({
-                sandbox: z.object({
-                    id: z.string(),
-                    port: z.number(),
-                }),
+                template: z.enum(Templates),
+                /** Of the site, when it is not the port of the template. */
+                port: z.number().optional(),
                 config: z
                     .object({
                         title: z.string().optional(),
@@ -133,29 +101,28 @@ export const sandboxRouter = createTRPCRouter({
                     .optional(),
             }),
         )
-        .mutation(async ({ input, ctx }) => {
-            // Forking a sandbox tied to another user's project would clone their
-            // source tree. Templates / fresh sandboxes resolve to no project and
-            // are allowed (blank-project + local-import flows fork a template).
-            await verifySandboxAccess(ctx.db, ctx.user.id, input.sandbox.id);
+        .mutation(async ({ input }) => {
+            // Takes the name of a template and no sandbox id, so nobody can clone the
+            // source tree of another user's project.
+            const template = sandboxes.templates[input.template];
             const MAX_RETRY_ATTEMPTS = 3;
             let lastError: Error | null = null;
 
             for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
                 try {
-                    const CodesandboxProvider = await getStaticCodeProvider(
-                        CodeProvider.CodeSandbox,
-                    );
-                    const sandbox = await CodesandboxProvider.createProject({
+                    const sandbox = await sandboxes.createProject({
                         source: 'template',
-                        id: input.sandbox.id,
+                        id: template.id,
 
                         // Metadata
                         title: input.config?.title,
                         tags: input.config?.tags,
                     });
 
-                    const previewUrl = getSandboxPreviewUrl(sandbox.id, input.sandbox.port);
+                    const previewUrl = sandboxes.previewUrl(
+                        sandbox.id,
+                        input.port ?? template.port,
+                    );
 
                     return {
                         sandboxId: sandbox.id,
@@ -186,7 +153,7 @@ export const sandboxRouter = createTRPCRouter({
         )
         .mutation(async ({ input, ctx }) => {
             await verifySandboxAccess(ctx.db, ctx.user.id, input.sandboxId);
-            const provider = await getProvider({ sandboxId: input.sandboxId });
+            const provider = await sandboxes.connect({ sandboxId: input.sandboxId });
             try {
                 await provider.stopProject({});
             } finally {
@@ -207,15 +174,12 @@ export const sandboxRouter = createTRPCRouter({
 
             for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
                 try {
-                    const CodesandboxProvider = await getStaticCodeProvider(
-                        CodeProvider.CodeSandbox,
-                    );
-                    const sandbox = await CodesandboxProvider.createProjectFromGit({
+                    const sandbox = await sandboxes.createProjectFromGit({
                         repoUrl: input.repoUrl,
                         branch: input.branch,
                     });
 
-                    const previewUrl = getSandboxPreviewUrl(sandbox.id, DEFAULT_PORT);
+                    const previewUrl = sandboxes.previewUrl(sandbox.id, DEFAULT_PORT);
 
                     return {
                         sandboxId: sandbox.id,

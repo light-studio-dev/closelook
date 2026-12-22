@@ -19,8 +19,6 @@ import {
     type CopyFilesInput,
     type CreateDirectoryInput,
     type CreateDirectoryOutput,
-    type CreateProjectInput,
-    type CreateProjectOutput,
     type CreateSessionInput,
     type CreateSessionOutput,
     type CreateTerminalInput,
@@ -157,47 +155,6 @@ export class CodesandboxProvider extends Provider {
         await this.client?.disconnect();
         this._client = null;
         this.sandbox = null;
-    }
-
-    static async createProject(input: CreateProjectInput): Promise<CreateProjectOutput> {
-        const sdk = new CodeSandbox();
-        const newSandbox = await sdk.sandboxes.create({
-            id: input.id,
-            source: 'template',
-            title: input.title,
-            description: input.description,
-            tags: input.tags,
-        });
-        return {
-            id: newSandbox.id,
-        };
-    }
-
-    static async createProjectFromGit(input: {
-        repoUrl: string;
-        branch: string;
-    }): Promise<CreateProjectOutput> {
-        const sdk = new CodeSandbox();
-        const TIMEOUT_MS = 30000;
-
-        const createPromise = sdk.sandboxes.create({
-            source: 'git',
-            url: input.repoUrl,
-            branch: input.branch,
-            async setup(session) {
-                await session.setup.run();
-            },
-        });
-
-        const timeoutPromise = new Promise<never>((_, reject) => {
-            setTimeout(() => reject(new Error('Repository access timeout')), TIMEOUT_MS);
-        });
-
-        const newSandbox = await Promise.race([createPromise, timeoutPromise]);
-
-        return {
-            id: newSandbox.id,
-        };
     }
 
     async pauseProject(input: PauseProjectInput): Promise<PauseProjectOutput> {

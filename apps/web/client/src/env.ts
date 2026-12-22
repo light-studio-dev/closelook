@@ -8,6 +8,9 @@ export const env = createEnv({
      */
     server: {
         NODE_ENV: z.enum(['development', 'test', 'production']),
+        // Where the sandboxes run, and their preview address if it is not the usual one
+        CODE_PROVIDER: z.enum(['code_sandbox']).default('code_sandbox'),
+        SANDBOX_PREVIEW_BASE_URL: z.string().optional(),
         CSB_API_KEY: z.string(),
         SUPABASE_DATABASE_URL: z.url(),
         SUPABASE_SERVICE_ROLE_KEY: z.string(),
@@ -84,6 +87,8 @@ export const env = createEnv({
      */
     runtimeEnv: {
         NODE_ENV: process.env.NODE_ENV,
+        CODE_PROVIDER: process.env.CODE_PROVIDER,
+        SANDBOX_PREVIEW_BASE_URL: process.env.SANDBOX_PREVIEW_BASE_URL,
         CSB_API_KEY: process.env.CSB_API_KEY,
         RESEND_API_KEY: process.env.RESEND_API_KEY,
         NEXT_PUBLIC_FEATURE_COLLABORATION: process.env.NEXT_PUBLIC_FEATURE_COLLABORATION,
